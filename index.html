@@ -1288,6 +1288,8 @@ function liveLoop() {
   const now = nowT();
   if (cam.readyState >= 2 && cam.videoWidth) {
     if (AI.ready && !Live.busy) liveDetect(now);
+    if (now - (Live.drawn || 0) < 0.03) { requestAnimationFrame(liveLoop); return; }
+    Live.drawn = now;
     draw(liveFS(now));
     if (Live.rec) { const s = now - Live.recT0; $('#liveStat').textContent = `REC ${fmtMS(s)}`; }
   }
