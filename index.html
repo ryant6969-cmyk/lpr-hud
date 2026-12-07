@@ -66,7 +66,7 @@ button{font:inherit;color:inherit;cursor:pointer}
 :focus-visible{outline:2px solid var(--red);outline-offset:2px}
 .stage{position:relative;display:grid;place-items:center;overflow:hidden}
 #hud{display:block;border-radius:14px;background:#050506;touch-action:manipulation}
-.busy{position:absolute;left:50%;bottom:14px;transform:translateX(-50%);width:min(300px,86%);background:rgba(0,0,0,.74);-webkit-backdrop-filter:blur(10px);backdrop-filter:blur(10px);border:1px solid var(--line);border-radius:14px;padding:10px 14px 12px;font-size:13px;text-align:center}
+.busy{position:absolute;left:50%;bottom:14px;transform:translateX(-50%);width:min(310px,88%);background:rgba(0,0,0,.76);-webkit-backdrop-filter:blur(10px);backdrop-filter:blur(10px);border:1px solid var(--line);border-radius:14px;padding:10px 14px 12px;font-size:13px;text-align:center}
 .busy[hidden]{display:none}
 .bar{height:4px;background:#2a2a2e;border-radius:2px;margin-top:8px;overflow:hidden}
 .bar i{display:block;height:100%;width:0;background:var(--red);border-radius:2px;transition:width .2s}
@@ -146,6 +146,7 @@ button{font:inherit;color:inherit;cursor:pointer}
   .tog input::after{content:"";position:absolute;top:2px;left:2px;width:27px;height:27px;border-radius:50%;background:#fff;transition:transform .2s}
   .tog input:checked{background:#34c759}
   .tog input:checked::after{transform:translateX(20px)}
+  .tog small{display:block;color:var(--dim);font-size:12.5px;margin-top:2px}
   .note{font-size:13px;color:var(--dim);margin:-2px 0 12px}
   .fine{font-size:12px;color:var(--dim);margin:18px 0 0}
   .wide{width:100%}
@@ -186,6 +187,10 @@ button{font:inherit;color:inherit;cursor:pointer}
         <label>Checklist, one feature per line (add @5 to pin a line to 5 seconds)<textarea data-k="hostChecks" rows="7" autocapitalize="characters" spellcheck="false"></textarea></label>
       </div>
 
+      <h3>Identification</h3>
+      <label class="tog"><span>Identify cars and people<small>Make and model, car color and body, man or woman, hair, top color</small></span><input type="checkbox" data-k="attrOn"></label>
+      <p class="note">Free and runs on your iPhone. The first time, it downloads the ID model once (about 85 MB, best on Wi-Fi), then it's saved on the phone. Make and model only shows when the AI is confident.</p>
+
       <h3>Plates</h3>
       <label class="tog"><span>Mask plates in saved videos</span><input type="checkbox" data-k="maskPlates"></label>
       <label class="tog"><span>Mask plates on screen too</span><input type="checkbox" data-k="maskLive"></label>
@@ -210,7 +215,7 @@ button{font:inherit;color:inherit;cursor:pointer}
         <label>Accent<select data-k="accent"><option value="red">Red</option><option value="amber">Amber</option><option value="ice">Ice</option></select></label>
       </div>
       <button class="pill wide" id="resetBtn">Reset settings</button>
-      <p class="fine">Everything runs on your iPhone. Video, plates and location never leave the phone. Live weather asks Open-Meteo for your area's forecast.</p>
+      <p class="fine">Detection, plates and ID all run on your iPhone, free. Your videos never leave the phone. Live weather asks Open-Meteo for your area's forecast.</p>
     </div>
   </section>
 
@@ -230,62 +235,73 @@ button{font:inherit;color:inherit;cursor:pointer}
 <input id="file" type="file" accept="video/*" hidden>
 
 <script type="text/js-worker" id="wsrc">
-let OR = null, objS = null, pdS = null, ocrS = null;
+let OR = null, objS = null, pdS = null, ocrS = null, attrS = null, BASE = '', attrLoading = null;
 const KEEP = [0, 1, 2, 3, 5, 7, 9, 11];
 const NAMES = {0: 'person', 1: 'bicycle', 2: 'car', 3: 'motorcycle', 5: 'bus', 7: 'truck', 9: 'light', 11: 'stop'};
 const VEH = new Set([2, 3, 5, 7]);
 const ALPHA = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ_';
+const CM = [0.48145466, 0.4578275, 0.40821073], CSD = [0.26862954, 0.26130258, 0.27577711];
+const CACHE = 'lprhud-models-v2';
 const clamp = (v, a, b) => v < a ? a : v > b ? b : v;
+const OPT = () => ({executionProviders: ['wasm'], graphOptimizationLevel: 'all'});
 self.onmessage = async e => {
   const m = e.data;
   try {
     if (m.type === 'init') await init(m);
+    else if (m.type === 'initAttr') { await setupEngine(m); await loadAttr(m.ver); }
     else if (m.type === 'detect') await detect(m);
   } catch (err) {
     postMessage({type: 'error', id: m.id == null ? null : m.id, message: String((err && err.message) || err)});
   }
 };
 async function grab(url, label) {
+  let cache = null;
+  try { cache = await caches.open(CACHE); const hit = await cache.match(url); if (hit) { const b = new Uint8Array(await hit.arrayBuffer()); postMessage({type: 'progress', label, got: b.length}); return b; } } catch (e) { cache = null; }
   const r = await fetch(url);
   if (!r.ok) throw new Error(label + ' download failed (' + r.status + ')');
-  const total = +r.headers.get('content-length') || 0;
-  if (!r.body || !r.body.getReader) { const b = new Uint8Array(await r.arrayBuffer()); postMessage({type: 'progress', label, got: b.length, total: b.length}); return b; }
-  const rd = r.body.getReader(), parts = []; let got = 0, last = 0;
-  for (;;) {
-    const {done, value} = await rd.read();
-    if (done) break;
-    parts.push(value); got += value.length;
-    const now = Date.now();
-    if (now - last > 150) { last = now; postMessage({type: 'progress', label, got, total}); }
+  let out;
+  if (!r.body || !r.body.getReader) out = new Uint8Array(await r.arrayBuffer());
+  else {
+    const rd = r.body.getReader(), parts = []; let got = 0, last = 0;
+    for (;;) { const {done, value} = await rd.read(); if (done) break; parts.push(value); got += value.length; const now = Date.now(); if (now - last > 150) { last = now; postMessage({type: 'progress', label, got}); } }
+    out = new Uint8Array(got); let o = 0; for (const p of parts) { out.set(p, o); o += p.length; }
   }
-  postMessage({type: 'progress', label, got, total: total || got});
-  const out = new Uint8Array(got); let o = 0;
-  for (const p of parts) { out.set(p, o); o += p.length; }
+  postMessage({type: 'progress', label, got: out.length});
+  try { if (cache) await cache.put(url, new Response(out, {headers: {'content-type': 'application/octet-stream'}})); } catch (e) {}
   return out;
 }
-async function init(m) {
-  const base = m.base;
-  importScripts(base + 'vendor/ort.wasm.min.js');
+async function setupEngine(m) {
+  if (OR) return;
+  BASE = m.base;
+  importScripts(BASE + 'vendor/ort.wasm.min.js');
   OR = self.ort;
   OR.env.wasm.numThreads = m.threads || 1;
   OR.env.wasm.proxy = false;
-  OR.env.wasm.wasmPaths = {mjs: base + 'vendor/ort-wasm-simd-threaded.mjs', wasm: base + 'vendor/ort-wasm-simd-threaded.wasm'};
-  const bin = await grab(base + 'vendor/ort-wasm-simd-threaded.wasm', 'engine');
-  OR.env.wasm.wasmBinary = bin.buffer;
-  const opt = {executionProviders: ['wasm'], graphOptimizationLevel: 'all'};
-  objS = await OR.InferenceSession.create(await grab(base + 'models/yolo26n.onnx', 'detector'), opt);
+  OR.env.wasm.wasmPaths = {mjs: BASE + 'vendor/ort-wasm-simd-threaded.mjs', wasm: BASE + 'vendor/ort-wasm-simd-threaded.wasm'};
+  OR.env.wasm.wasmBinary = (await grab(BASE + 'vendor/ort-wasm-simd-threaded.wasm?v=' + m.ver, m.engineLabel || 'engine')).buffer;
+}
+async function init(m) {
+  await setupEngine(m);
+  objS = await OR.InferenceSession.create(await grab(BASE + 'models/yolo26n.onnx?v=' + m.ver, 'detector'), OPT());
   await objS.run({[objS.inputNames[0]]: new OR.Tensor('float32', new Float32Array(3 * 64 * 64), [1, 3, 64, 64])});
   postMessage({type: 'ready', what: 'objects'});
-  pdS = await OR.InferenceSession.create(await grab(base + 'models/plate_det.onnx', 'plates'), opt);
-  ocrS = await OR.InferenceSession.create(await grab(base + 'models/plate_ocr.onnx', 'reader'), opt);
+  pdS = await OR.InferenceSession.create(await grab(BASE + 'models/plate_det.onnx?v=' + m.ver, 'plates'), OPT());
+  ocrS = await OR.InferenceSession.create(await grab(BASE + 'models/plate_ocr.onnx?v=' + m.ver, 'reader'), OPT());
   postMessage({type: 'ready', what: 'plates'});
+}
+async function loadAttr(ver) {
+  if (attrS) return;
+  if (!attrLoading) attrLoading = (async () => { attrS = await OR.InferenceSession.create(await grab(BASE + 'models/attr_vision.onnx?v=' + ver, 'identity'), OPT()); postMessage({type: 'ready', what: 'attr'}); })();
+  return attrLoading;
 }
 async function detect(m) {
   const t0 = performance.now();
   const dets = m.img ? await runObj(m.img, m.lb) : [];
   const plates = [];
   if (pdS && ocrS) for (const j of m.jobs || []) plates.push(await runPlate(j));
-  postMessage({type: 'result', id: m.id, dets, plates, ms: performance.now() - t0});
+  let attr = null;
+  if (attrS && m.attr && m.attr.length) attr = await runAttr(m.attr);
+  postMessage({type: 'result', id: m.id, dets, plates, attr, ms: performance.now() - t0}, attr ? [attr.emb.buffer] : []);
 }
 function iou(a, b) {
   const x1 = Math.max(a.x, b.x), y1 = Math.max(a.y, b.y), x2 = Math.min(a.x + a.w, b.x + b.w), y2 = Math.min(a.y + a.h, b.y + b.h);
@@ -354,6 +370,16 @@ async function runPlate(j) {
   }
   return {jid: j.jid, found: true, box, text, conf: cnt ? sum / cnt : 0, det: best.s};
 }
+async function runAttr(jobs) {
+  const N = jobs.length, P = 224 * 224, x = new Float32Array(N * 3 * P);
+  jobs.forEach((j, k) => {
+    const d = j.data, o = k * 3 * P;
+    for (let i = 0, q = 0; i < P; i++, q += 4) { x[o + i] = (d[q] / 255 - CM[0]) / CSD[0]; x[o + P + i] = (d[q + 1] / 255 - CM[1]) / CSD[1]; x[o + 2 * P + i] = (d[q + 2] / 255 - CM[2]) / CSD[2]; }
+  });
+  const out = await attrS.run({[attrS.inputNames[0]]: new OR.Tensor('float32', x, [N, 3, 224, 224])});
+  const e = out[attrS.outputNames[0]];
+  return {aids: jobs.map(j => j.aid), emb: new Float32Array(e.data), dim: e.dims[1]};
+}
 </script>
 
 <script>
@@ -361,6 +387,7 @@ async function runPlate(j) {
 'use strict';
 const $ = s => document.querySelector(s);
 const SITE = 'ryant6969-cmyk.github.io/lpr-hud';
+const VER = '2';
 const IS_IPHONE = /iPhone|iPod/.test(navigator.userAgent);
 if (!IS_IPHONE) { $('#gurl').textContent = SITE; $('#gate').hidden = false; return; }
 $('#app').hidden = false;
@@ -377,6 +404,7 @@ const IoU = (a, b) => { const x1 = Math.max(a.x, b.x), y1 = Math.max(a.y, b.y), 
 const ub = (arr, x) => { let lo = 0, hi = arr.length; while (lo < hi) { const m = (lo + hi) >> 1; if (arr[m] <= x) lo = m + 1; else hi = m; } return lo; };
 const seeded = n => { const x = Math.sin(n * 127.1 + 311.7) * 43758.5453; return x - Math.floor(x); };
 const clip = (s, n) => { s = s || ''; return s.length > n ? s.slice(0, n) : s; };
+const overlap = (a, b) => a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h;
 function hsv(r, g, b) { r /= 255; g /= 255; b /= 255; const mx = Math.max(r, g, b), mn = Math.min(r, g, b), d = mx - mn; let h = 0; if (d) { if (mx === r) h = ((g - b) / d) % 6; else if (mx === g) h = (b - r) / d + 2; else h = (r - g) / d + 4; h *= 60; if (h < 0) h += 360; } return [h, mx ? d / mx : 0, mx]; }
 const fmtTC = t => { t = Math.max(0, t); const m = Math.floor(t / 60), s = t - m * 60; return `${p2(m)}:${s.toFixed(2).padStart(5, '0')}`; };
 const fmtTrk = t => { t = Math.max(0, t); const m = Math.floor(t / 60), s = t - m * 60; return `${p2(m)}:${s.toFixed(1).padStart(4, '0')}`; };
@@ -384,7 +412,7 @@ const fmtMS = t => { t = Math.max(0, t || 0); return `${Math.floor(t / 60)}:${p2
 const hhmmss = d => `${p2(d.getHours())}:${p2(d.getMinutes())}:${p2(d.getSeconds())}`;
 const stamp = () => { const d = new Date(); return `${d.getFullYear()}${p2(d.getMonth() + 1)}${p2(d.getDate())}-${p2(d.getHours())}${p2(d.getMinutes())}${p2(d.getSeconds())}`; };
 let toastT = 0;
-function toast(msg, ms = 2600) { const el = $('#toast'); el.textContent = msg; el.classList.add('on'); clearTimeout(toastT); toastT = setTimeout(() => el.classList.remove('on'), ms); }
+function toast(msg, ms = 2800) { const el = $('#toast'); el.textContent = msg; el.classList.add('on'); clearTimeout(toastT); toastT = setTimeout(() => el.classList.remove('on'), ms); }
 
 /* ---------- settings ---------- */
 const DEF = {
@@ -393,6 +421,7 @@ const DEF = {
   hostColor: 'RED', hostMake: 'DODGE', hostModel: 'CHALLENGER', hostBody: '2-DOOR MUSCLE COUPE',
   hostProfile: '2019 CHALLENGER GT AWD', hostEngine: '3.6L PENTASTAR V6 // 305 HP', hostDrive: '268 LB-FT // 8-SPD AUTO // AWD',
   hostChecks: 'HOOD // RED PAINT\nMIRROR CAP // BODY COLOR\nLONG DOOR // 2-DOOR COUPE\nREAR BENCH // 5-SEAT\nSHIFTER // PISTOL-GRIP 8-SPD\nCLUSTER // TWIN-POD 7" TFT\nWHEEL BADGE // DODGE',
+  attrOn: true,
   maskPlates: true, maskLive: false, showPeople: true, showLights: true, showScene: true, showSpeed: true,
   camLabel: 'IPHONE', envText: '48°F // CLEAR', autoWx: true, lens: 'wide', detail: 'balanced', quality: '1080', accent: 'red', lat: null, lon: null
 };
@@ -407,7 +436,7 @@ const FOV = {wide: 68, ultra: 108};
 
 /* ---------- colours ---------- */
 const ACC = {red: '#ff3b30', amber: '#ffb020', ice: '#5ac8fa'};
-const INK = '#f4f4f2', DIM = 'rgba(244,244,242,0.62)', FAINT = 'rgba(244,244,242,0.34)', GRN = '#7be38a', SKYC = '#8ec5ff';
+const INK = '#f4f4f2', DIM = 'rgba(244,244,242,0.64)', FAINT = 'rgba(244,244,242,0.34)', GRN = '#7be38a', SKYC = '#8ec5ff', IDC = '#7fdcff';
 let A = ACC.red, WARN = '#ffb020';
 function applyAccent() { A = ACC[S.accent] || ACC.red; WARN = S.accent === 'amber' ? '#ffe7a3' : '#ffb020'; document.documentElement.style.setProperty('--red', A); }
 
@@ -425,10 +454,10 @@ function setQuality() {
 }
 function buildFx() {
   const c = document.createElement('canvas'); c.width = OW; c.height = OH; const g = c.getContext('2d');
-  g.fillStyle = 'rgba(0,0,0,0.11)'; const st = Math.max(2, Math.round(3 * U)), lh = Math.max(1, Math.round(U));
+  g.fillStyle = 'rgba(0,0,0,0.09)'; const st = Math.max(2, Math.round(3 * U)), lh = Math.max(1, Math.round(U));
   for (let y = 0; y < OH; y += st) g.fillRect(0, y, OW, lh);
-  const r = g.createRadialGradient(OW / 2, OH / 2, OH * 0.28, OW / 2, OH / 2, OH * 0.78);
-  r.addColorStop(0, 'rgba(0,0,0,0)'); r.addColorStop(1, 'rgba(0,0,0,0.42)'); g.fillStyle = r; g.fillRect(0, 0, OW, OH);
+  const r = g.createRadialGradient(OW / 2, OH / 2, OH * 0.3, OW / 2, OH / 2, OH * 0.8);
+  r.addColorStop(0, 'rgba(0,0,0,0)'); r.addColorStop(1, 'rgba(0,0,0,0.4)'); g.fillStyle = r; g.fillRect(0, 0, OW, OH);
   return c;
 }
 function fitCanvas() { const st = $('#stage'); const W = st.clientWidth - 16, H = st.clientHeight - 8; if (W <= 0 || H <= 0) return; const s = Math.min(W / OW, H / OH); hud.style.width = Math.floor(OW * s) + 'px'; hud.style.height = Math.floor(OH * s) + 'px'; }
@@ -459,10 +488,10 @@ function layoutFor(sw, sh) {
   if (!sw || !sh) { sw = 9; sh = 16; }
   if (sh >= sw) {
     const vid = {x: 0, y: 0, w: OW, h: OH}, ph = 338 * U, py = OH - ph - 34 * U;
-    return {kind: 'tall', vid, crop: cover(sw, sh, vid), panel: {x: 12 * U, y: py, w: OW - 24 * U, h: ph}, footY: OH - 13 * U};
+    return {kind: 'tall', vid, crop: cover(sw, sh, vid), panel: {x: 12 * U, y: py, w: OW - 24 * U, h: ph}, footY: OH - 13 * U, lab: {x: 0, w: OW, top: 150 * U, bot: py - 16 * U}};
   }
   const vy = 150 * U, vh = Math.min(OW * sh / sw, OH * 0.42), vid = {x: 0, y: vy, w: OW, h: vh}, py = vy + vh + 26 * U;
-  return {kind: 'stack', vid, crop: cover(sw, sh, vid), panel: {x: 12 * U, y: py, w: OW - 24 * U, h: OH - py - 40 * U}, footY: OH - 13 * U};
+  return {kind: 'stack', vid, crop: cover(sw, sh, vid), panel: {x: 12 * U, y: py, w: OW - 24 * U, h: OH - py - 40 * U}, footY: OH - 13 * U, lab: {x: 0, w: OW, top: vy + 2, bot: vy + vh - 2}};
 }
 const mainMap = FS => ({ox: FS.L.vid.x, oy: FS.L.vid.y, sx: FS.L.crop.sx, sy: FS.L.crop.sy, s: FS.L.crop.s, SW: FS.sw, SH: FS.sh});
 function mapN(M, b) { return {x: M.ox + (b.x * M.SW - M.sx) * M.s, y: M.oy + (b.y * M.SH - M.sy) * M.s, w: b.w * M.SW * M.s, h: b.h * M.SH * M.s}; }
@@ -472,6 +501,19 @@ function maskPlate(M, vb, rel, cr) {
   const x0 = Math.max(r.x, cr.x), y0 = Math.max(r.y, cr.y), x1 = Math.min(r.x + r.w, cr.x + cr.w), y1 = Math.min(r.y + r.h, cr.y + cr.h);
   if (x1 - x0 >= 2 && y1 - y0 >= 2) pixelate(x0, y0, x1 - x0, y1 - y0);
 }
+
+/* ---------- identity text ---------- */
+const UNRES = 'UNRESOLVED';
+// In a replayed clip the HUD "makes" each ID at tr.idT, so nothing about a car or person shows before that moment.
+function idOn(tr, FS) { if (!FS || !FS.video) return true; const t0 = tr.idT != null ? tr.idT : tr.readT != null ? tr.readT : tr.firstT; return FS.tt >= t0 - 1e-6; }
+// Name shown for a car: "HONDA PILOT" when the model is sure, "HONDA SUV" when only the brand is, else nothing.
+function vehName(tr, FS) { const a = tr.at; if (!a || !idOn(tr, FS)) return ''; if (a.model) return `${a.make} ${a.model}`.trim(); return ''; }
+function vehMake(tr, FS) { const a = tr.at; return a && idOn(tr, FS) && a.make ? a.make : ''; }
+function vehColor(tr, FS) { if (!idOn(tr, FS)) return ''; return (tr.at && tr.at.color) || tr.color || ''; }
+function vehBody(tr, FS) { const base = tr.clsName || 'VEHICLE'; if (!idOn(tr, FS)) return base; return (tr.at && tr.at.body) || base; }
+function vehTitle(tr, FS) { const n = vehName(tr, FS); if (n) return n; const mk = vehMake(tr, FS); return [vehColor(tr, FS), mk, vehBody(tr, FS)].filter(Boolean).join(' '); }
+function pedInfo(tr, FS) { const a = (idOn(tr, FS) && tr.at) || {}; return {gender: a.gender || '', hair: a.hair || '', top: a.top || ''}; }
+const idConf = (tr, FS) => idOn(tr, FS) && tr.at && tr.at.mmP ? tr.at.mmP : 0;
 
 /* ---------- drawing ---------- */
 function draw(FS) {
@@ -509,56 +551,93 @@ function stText(st) {
   if (S.showSpeed && st.moving && st.mph != null) s += ` ~${st.mph} MPH`;
   return [s, st.moving ? INK : st.label === 'STOPPED' ? WARN : DIM];
 }
+function labelBlock(lines) {
+  let w = 0; const lh = [];
+  for (const l of lines) { if (l.mask) { ctx.font = F(l.sz, 700); l.tw = ctx.measureText('PLATE  MASKED').width + 7 * l.sz * U * 0.62; } else { ctx.font = F(l.sz, l.w || 400); l.tw = ctx.measureText(l.t).width; } w = Math.max(w, l.tw); lh.push(l.sz * U * 1.34); }
+  const p = 5 * U; return {w: w + p * 2 + 3 * U, h: lh.reduce((a, b) => a + b, 0) + p * 1.1, p, lh};
+}
+function placeLabel(blk, r, placed, B) {
+  const g = 4 * U, cands = [[r.x, r.y - blk.h - g], [r.x, r.y + r.h + g], [r.x + r.w - blk.w, r.y - blk.h - g], [r.x, r.y - 2 * blk.h - 2 * g], [r.x + r.w + g, r.y], [r.x - blk.w - g, r.y]];
+  for (const [x0, y0] of cands) { const R = {x: clamp(x0, B.x + 3, B.x + B.w - blk.w - 3), y: y0, w: blk.w, h: blk.h}; if (R.y < B.top || R.y + R.h > B.bot) continue; if (!placed.some(p => overlap(p, R))) { placed.push(R); return R; } }
+  const R = {x: clamp(r.x, B.x + 3, B.x + B.w - blk.w - 3), y: clamp(r.y - blk.h - g, B.top, Math.max(B.top, B.bot - blk.h)), w: blk.w, h: blk.h}; placed.push(R); return R;
+}
+function paintLabel(blk, R, lines, bar) {
+  ctx.fillStyle = 'rgba(5,7,9,0.7)'; ctx.fillRect(R.x, R.y, R.w, R.h);
+  ctx.fillStyle = bar; ctx.fillRect(R.x, R.y, 2.5 * U, R.h);
+  let y = R.y + blk.p * 0.55; const x = R.x + 2.5 * U + blk.p;
+  lines.forEach((l, i) => {
+    y += blk.lh[i]; const by = y - l.sz * U * 0.3;
+    if (l.mask) { ctx.font = F(l.sz, 700); ctx.fillStyle = WARN; ctx.textAlign = 'left'; ctx.fillText('PLATE ', x, by); const w0 = ctx.measureText('PLATE ').width, wb = blocks(x + w0, by, l.sz, 7, WARN); ctx.font = F(l.sz, 700); ctx.fillStyle = WARN; ctx.fillText(' MASKED', x + w0 + wb, by); }
+    else T(l.t, x, by, l.sz, l.col, l.w || 400);
+  });
+}
 function drawTracks(FS, M) {
-  for (const d of FS.tracks) {
-    const r = mapN(M, d.box); if (r.w < 3 || r.h < 3) continue;
-    ctx.globalAlpha = d.alpha;
-    if (d.isTarget) drawTarget(d, r, FS);
-    else if (d.group === 'veh') drawVeh(d, r, FS);
-    else if (d.group === 'ped' || d.group === 'bike') drawPed(d, r);
-    else if (d.group === 'sig') drawSig(d, r);
-    else if (d.group === 'sign') drawSign(d, r);
-  }
+  const placed = [], B = FS.L.lab, boxes = [];
+  for (const d of FS.tracks) { const r = mapN(M, d.box); if (r.w < 3 || r.h < 3) continue; boxes.push([d, r]); }
+  for (const [d, r] of boxes) { ctx.globalAlpha = d.alpha; drawBox(d, r, FS); }
+  // labels: target first, then by size
+  const order = boxes.slice().sort((a, b) => (b[0].isTarget - a[0].isTarget) || (b[1].w * b[1].h - a[1].w * a[1].h));
+  for (const [d, r] of order) { ctx.globalAlpha = d.alpha; drawLabelFor(d, r, FS, placed, B); }
   ctx.globalAlpha = 1;
 }
-function maskedChip(x, y, sz) {
-  const a = 'PLATE ', b = ' MASKED', px = 4 * U; ctx.font = F(sz, 700);
-  const wa = ctx.measureText(a).width, wb = ctx.measureText(b).width, wk = 7 * sz * U * 0.62;
-  ctx.fillStyle = WARN; ctx.fillRect(x, y - sz * U * 1.05, wa + wk + wb + 2 * px, sz * U * 1.42);
-  ctx.fillStyle = '#111'; ctx.textAlign = 'left'; ctx.fillText(a, x + px, y); blocks(x + px + wa, y, sz, 7, '#111'); ctx.font = F(sz, 700); ctx.fillStyle = '#111'; ctx.fillText(b, x + px + wa + wk, y);
+function lockAnim(d, FS) { const age = FS.tt - (d.tr.confT == null ? -9 : d.tr.confT); return age >= 0 && age < 0.35 ? 1 - age / 0.35 : 0; }
+function drawBox(d, r, FS) {
+  const la = lockAnim(d, FS);
+  if (d.isTarget) { drawTargetBox(d, r); return; }
+  if (d.group === 'veh') {
+    ctx.lineWidth = Math.max(1, U); ctx.strokeStyle = 'rgba(255,255,255,0.38)'; ctx.strokeRect(r.x, r.y, r.w, r.h);
+    corners(r, Math.max(5 * U, Math.min(r.w, r.h) * 0.2), 'rgba(255,255,255,0.96)', 1.6 * U);
+  } else if (d.group === 'ped' || d.group === 'bike') {
+    ctx.lineWidth = Math.max(1, U); ctx.strokeStyle = 'rgba(230,236,240,0.62)'; ctx.strokeRect(r.x, r.y, r.w, r.h);
+    corners(r, Math.max(4 * U, Math.min(r.w, r.h) * 0.16), 'rgba(230,236,240,0.9)', 1.3 * U);
+  } else if (d.group === 'sig') {
+    const st = d.light, col = st === 'RED' ? '#ff4b3e' : st === 'GREEN' ? '#5be37a' : st === 'AMBER' ? '#ffc23d' : DIM; ctx.lineWidth = Math.max(1, U); ctx.strokeStyle = col; ctx.strokeRect(r.x, r.y, r.w, r.h);
+  } else { ctx.lineWidth = Math.max(1, U); ctx.strokeStyle = '#ff6b5e'; ctx.strokeRect(r.x, r.y, r.w, r.h); }
+  if (la > 0) { const g = la * Math.max(10 * U, Math.min(r.w, r.h) * 0.3); const save = ctx.globalAlpha; ctx.globalAlpha = save * la; corners({x: r.x - g, y: r.y - g, w: r.w + 2 * g, h: r.h + 2 * g}, Math.max(6 * U, Math.min(r.w, r.h) * 0.22), IDC, 2 * U); ctx.globalAlpha = save; }
+  const ia = d.tr.idT != null ? FS.tt - d.tr.idT : -1;
+  if (ia >= 0 && ia < 0.9) { const save = ctx.globalAlpha; ctx.globalAlpha = save * (1 - ia / 0.9); ctx.lineWidth = 2 * U; ctx.strokeStyle = IDC; ctx.strokeRect(r.x - 2 * U, r.y - 2 * U, r.w + 4 * U, r.h + 4 * U); ctx.globalAlpha = save; }
 }
-function drawVeh(d, r, FS) {
-  const big = r.w > 74 * U;
-  ctx.lineWidth = Math.max(1, U); ctx.strokeStyle = 'rgba(255,255,255,0.42)'; ctx.strokeRect(r.x, r.y, r.w, r.h);
-  corners(r, Math.max(5 * U, Math.min(r.w, r.h) * 0.2), 'rgba(255,255,255,0.95)', 1.6 * U);
-  chip(big ? `VEH ${pad(d.num)} ${d.clsName}${d.color ? ' ' + d.color : ''} ${d.score.toFixed(2)}` : `VEH ${pad(d.num)}`, r.x, r.y - 5 * U, 9.5, INK, 'rgba(0,0,0,0.58)');
-  if (!big) return;
-  let y = r.y + r.h + 14 * U;
-  const s = stText(d.st); if (s) { chip(s[0], r.x, y, 9.5, s[1], 'rgba(0,0,0,0.58)'); y += 15 * U; }
-  if (d.plate) { if (FS.hideText) maskedChip(r.x, y, 9.5); else chip(`PLATE ${d.plate.text} ${d.plate.conf.toFixed(2)}`, r.x, y, 9.5, '#111', WARN, 700); }
-  else if (S.showSpeed && d.range) T(`RNG-${d.range.toFixed(1)}M`, r.x, y, 8.5, FAINT);
+function drawLabelFor(d, r, FS, placed, B) {
+  if (d.isTarget) { drawTargetLabels(d, r, FS); return; }
+  const tr = d.tr, lines = [];
+  let bar = 'rgba(255,255,255,0.85)';
+  if (d.group === 'veh') {
+    const big = r.w > 70 * U, name = vehName(tr, FS), body = vehBody(tr, FS), color = vehColor(tr, FS), make = vehMake(tr, FS);
+    if (!big) { lines.push({t: `VEH ${pad(d.num)}`, sz: 9, col: INK, w: 700}); }
+    else {
+      lines.push({t: `VEH ${pad(d.num)}  ${name || (make ? make + ' ' + body : body)}`, sz: 10, col: INK, w: 700});
+      const s = stText(d.st), parts = [color, name ? body : '', s ? s[0] : ''].filter(Boolean);
+      if (parts.length) lines.push({t: parts.join(' · '), sz: 9, col: s && d.st.moving ? INK : DIM});
+      if (d.plate) lines.push(FS.hideText ? {mask: true, sz: 9} : {t: `PLATE ${d.plate.text}  ${d.plate.conf.toFixed(2)}`, sz: 9, col: WARN, w: 700});
+      if (d.st && d.st.moving) bar = INK; else bar = 'rgba(255,255,255,0.55)';
+      if (vehName(tr, FS)) bar = IDC;
+    }
+  } else if (d.group === 'ped' || d.group === 'bike') {
+    const big = r.h > 70 * U, p = pedInfo(tr, FS), tag = d.group === 'bike' ? 'CYC' : 'PED';
+    lines.push({t: `${tag} ${pad(d.num)}${big && p.gender ? '  ' + p.gender : ''}`, sz: 9, col: INK, w: 700});
+    if (big) { const s = stText(d.st), parts = [p.hair, p.top, s ? s[0] : ''].filter(Boolean); if (parts.length) lines.push({t: parts.join(' · '), sz: 8.5, col: DIM}); }
+    bar = 'rgba(230,236,240,0.6)'; if (p.gender || p.hair) bar = IDC;
+  } else if (d.group === 'sig') {
+    const st = d.light; lines.push({t: `SIG ${pad(d.num)}${st ? ' ' + st : ''}`, sz: 8.5, col: st === 'RED' ? '#ff6b5e' : st === 'GREEN' ? '#6be88a' : st === 'AMBER' ? '#ffc23d' : DIM, w: 700}); bar = lines[0].col;
+  } else { lines.push({t: 'SIGN // STOP', sz: 8.5, col: '#ff6b5e', w: 700}); bar = '#ff6b5e'; }
+  const blk = labelBlock(lines), R = placeLabel(blk, r, placed, B);
+  paintLabel(blk, R, lines, bar);
+  const ia = tr.idT != null ? FS.tt - tr.idT : -1;
+  if (ia >= 0 && ia < 1.2 && (d.group === 'veh' || d.group === 'ped')) { const save = ctx.globalAlpha; ctx.globalAlpha = save * (1 - ia / 1.2); chip('IDENTIFIED', R.x, R.y - 3 * U, 8, '#001018', IDC, 700); ctx.globalAlpha = save; }
 }
-function drawPed(d, r) {
-  ctx.lineWidth = Math.max(1, U); ctx.strokeStyle = 'rgba(230,230,230,0.6)'; ctx.strokeRect(r.x, r.y, r.w, r.h);
-  chip(`${d.group === 'bike' ? 'CYC' : 'PED'} ${pad(d.num)}`, r.x, r.y - 5 * U, 9, INK, 'rgba(0,0,0,0.5)');
-  if (r.h > 56 * U) { const s = stText(d.st); if (s) chip(s[0], r.x, r.y + r.h + 13 * U, 8.5, s[1], 'rgba(0,0,0,0.5)'); }
-}
-function drawSig(d, r) {
-  const st = d.light, col = st === 'RED' ? '#ff4b3e' : st === 'GREEN' ? '#5be37a' : st === 'AMBER' ? '#ffc23d' : DIM;
-  ctx.lineWidth = Math.max(1, U); ctx.strokeStyle = col; ctx.strokeRect(r.x, r.y, r.w, r.h);
-  chip(`SIG ${pad(d.num)}${st ? ' ' + st : ''}`, r.x, r.y - 4 * U, 8.5, col, 'rgba(0,0,0,0.5)');
-}
-function drawSign(d, r) { ctx.lineWidth = Math.max(1, U); ctx.strokeStyle = '#ff6b5e'; ctx.strokeRect(r.x, r.y, r.w, r.h); chip('SIGN // STOP', r.x, r.y - 4 * U, 8.5, '#ff6b5e', 'rgba(0,0,0,0.5)'); }
 function rangeWord(d) { if (d.close == null || d.range == null) return ''; const mph = Math.round(Math.abs(d.close) * 2.237); return mph < 2 ? 'HOLDING' : (d.close > 0 ? 'CLOSING ' : 'OPENING ') + mph + 'MPH'; }
-function drawTarget(d, r, FS) {
+function drawTargetBox(d, r) {
   ctx.lineWidth = 2 * U; ctx.strokeStyle = A; ctx.strokeRect(r.x, r.y, r.w, r.h);
   const e = {x: r.x - 5 * U, y: r.y - 5 * U, w: r.w + 10 * U, h: r.h + 10 * U}; corners(e, Math.max(8 * U, Math.min(e.w, e.h) * 0.25), A, 3 * U);
   const cx = r.x + r.w / 2, cy = r.y + r.h / 2; ctx.lineWidth = U; ctx.beginPath(); ctx.moveTo(cx - 6 * U, cy); ctx.lineTo(cx + 6 * U, cy); ctx.moveTo(cx, cy - 6 * U); ctx.lineTo(cx, cy + 6 * U); ctx.stroke();
+}
+function drawTargetLabels(d, r, FS) {
+  const e = {x: r.x - 5 * U, y: r.y - 5 * U, w: r.w + 10 * U, h: r.h + 10 * U};
   chip(`${(S.tgtVehicle || 'VEHICLE').toUpperCase()} // WATCHLIST MATCH`, e.x, e.y - 6 * U, 9, INK, 'rgba(0,0,0,0.72)');
   chip(`TARGET // ${handleU()}`, e.x, e.y - 22 * U, 11, '#fff', A, 700);
-  const rw = S.showSpeed ? rangeWord(d) : '';
-  const trk = FS.tgtInfo ? FS.tgtInfo.tracked : 0;
+  const rw = S.showSpeed ? rangeWord(d) : '', trk = FS.tgtInfo ? FS.tgtInfo.tracked : 0;
   chip(`${S.showSpeed && d.range ? `RNG-${d.range.toFixed(1)}M  ` : ''}TRK ${fmtTrk(trk)}  CONF ${d.score.toFixed(2)}${rw ? '  ' + rw : ''}`, e.x, e.y + e.h + 15 * U, 9, INK, 'rgba(0,0,0,0.62)');
+  const cx = r.x + r.w / 2, cy = r.y + r.h / 2;
   T(`X${pad(cx / U, 4)} Y${pad(cy / U, 4)} W${pad(r.w / U, 4)} H${pad(r.h / U, 4)}`, e.x, e.y + e.h + 29 * U, 8, DIM);
 }
 function drawScene(FS, M) {
@@ -598,7 +677,7 @@ function drawCallouts(FS, v) {
 }
 function drawHeader(FS) {
   const L = FS.L, m = 22 * U;
-  if (L.kind === 'tall') { const hh = 175 * U, g = ctx.createLinearGradient(0, 0, 0, hh); g.addColorStop(0, 'rgba(0,0,0,0.8)'); g.addColorStop(0.62, 'rgba(0,0,0,0.42)'); g.addColorStop(1, 'rgba(0,0,0,0)'); ctx.fillStyle = g; ctx.fillRect(0, 0, OW, hh); }
+  if (L.kind === 'tall') { const hh = 175 * U, g = ctx.createLinearGradient(0, 0, 0, hh); g.addColorStop(0, 'rgba(0,0,0,0.82)'); g.addColorStop(0.62, 'rgba(0,0,0,0.44)'); g.addColorStop(1, 'rgba(0,0,0,0)'); ctx.fillStyle = g; ctx.fillRect(0, 0, OW, hh); }
   let y = 38 * U;
   T(`LPR // MOBILE UNIT ${clip(S.unit, 6)}`, m, y, 18, INK, 700);
   y += 22 * U; T(FS.clockText, m, y, 12.5, INK);
@@ -606,6 +685,7 @@ function drawHeader(FS) {
   y += 19 * U; kv('CAM', FS.camLine, y);
   y += 15 * U; kv('ENV', FS.envLine, y);
   y += 15 * U; kv('SUN', FS.sunLine, y);
+  y += 15 * U; kv('ID', FS.idLine, y);
   const R = OW - m; let yr = 38 * U;
   T('REC // LIVE', R, yr, 16, INK, 700, 'right');
   if (FS.blink) { const rw = TW('REC // LIVE', 16, 700); ctx.fillStyle = '#ff3b30'; ctx.beginPath(); ctx.arc(R - rw - 11 * U, yr - 6 * U, 5 * U, 0, 7); ctx.fill(); }
@@ -624,7 +704,7 @@ function drawFooter(FS) {
 }
 function drawPanel(FS) {
   const L = FS.L, P = L.panel;
-  ctx.fillStyle = 'rgba(5,6,8,0.86)'; ctx.fillRect(0, P.y - 12 * U, OW, OH - P.y + 12 * U);
+  ctx.fillStyle = 'rgba(5,6,8,0.9)'; ctx.fillRect(0, P.y - 12 * U, OW, OH - P.y + 12 * U);
   ctx.fillStyle = 'rgba(255,255,255,0.10)'; ctx.fillRect(0, P.y - 12 * U, OW, 1);
   if (L.kind === 'tall') { const g = 12 * U, lw = Math.floor((P.w - g) / 2); drawCard(FS, {x: P.x, y: P.y, w: lw, h: P.h}, false); drawReads(FS, {x: P.x + lw + g, y: P.y, w: P.w - lw - g, h: P.h}); }
   else { const ch = Math.min(236 * U, P.h * 0.44); drawCard(FS, {x: P.x, y: P.y, w: P.w, h: ch}, true); drawReads(FS, {x: P.x, y: P.y + ch + 14 * U, w: P.w, h: P.h - ch - 14 * U}); }
@@ -645,24 +725,26 @@ function zoomInto(FS, d, R) {
   ctx.strokeStyle = 'rgba(255,255,255,0.45)'; ctx.lineWidth = U; ctx.strokeRect(R.x + (b.x * sw - zx) * s, R.y + (b.y * sh - zy) * s, bwp * s, bhp * s);
 }
 function thumbInto(FS, tr, R) {
-  const th = tr.thumb; if (!th) { emptyImg(R, 'NO IMAGE'); return; }
+  const th = tr.thumb; if (!th || !th.width) { emptyImg(R, 'NO IMAGE'); return; }
   const s = Math.max(R.w / th.width, R.h / th.height), cw = R.w / s, ch = R.h / s, sx = (th.width - cw) / 2, sy = (th.height - ch) / 2;
   ctx.drawImage(th, sx, sy, cw, ch, R.x, R.y, R.w, R.h);
   if (FS.mask && tr.plateRel && tr.thumbRegion) { const G = tr.thumbRegion, SW = th.width / G.w, SH = th.height / G.h; maskPlate({ox: R.x, oy: R.y, SW, SH, sx: G.x * SW + sx, sy: G.y * SH + sy, s}, tr.thumbVBox, tr.plateRel, R); }
 }
 function drawCard(FS, R, wide) { if (S.mode === 'host') hostCard(FS, R); else if (S.mode === 'target') targetCard(FS, R, wide); else scanCard(FS, R, wide); }
-function cardGeom(R, wide, y) {
+function cardGeom(R, wide, y, imgH) {
   const p = 12 * U;
-  if (wide) { const img = {x: R.x + p, y: y + 10 * U, w: Math.round(R.w * 0.42), h: R.y + R.h - y - 22 * U}; return {img, fx: img.x + img.w + 16 * U, fy: y + 26 * U, fr: R.x + R.w - p}; }
-  const img = {x: R.x + p, y: y + 10 * U, w: R.w - 2 * p, h: 128 * U}; return {img, fx: R.x + p, fy: img.y + img.h + 20 * U, fr: R.x + R.w - p};
+  if (wide) { const img = {x: R.x + p, y: y + 10 * U, w: Math.round(R.w * 0.42), h: R.y + R.h - y - 22 * U}; return {img, fx: img.x + img.w + 16 * U, fy: y + 26 * U, fr: R.x + R.w - p, wide: true}; }
+  const img = {x: R.x + p, y: y + 10 * U, w: R.w - 2 * p, h: imgH || 120 * U}; return {img, fx: R.x + p, fy: img.y + img.h + 20 * U, fr: R.x + R.w - p};
 }
-function rows(G) { let y = G.fy; const vx = G.fx + 74 * U, maxc = Math.max(8, Math.floor((G.fr - vx) / (6.05 * U))); return (k, val, col) => { T(k, G.fx, y, 9.5, DIM); if (typeof val === 'function') val(vx, y); else T(clip(val, maxc), vx, y, 10, col || INK, 700); y += 15.5 * U; }; }
+function rows(G, lh = 15.5) { let y = G.fy; const vx = G.fx + 74 * U, maxc = Math.max(8, Math.floor((G.fr - vx) / (6.05 * U))); return (k, val, col) => { T(k, G.fx, y, 9.5, DIM); if (typeof val === 'function') val(vx, y); else T(clip(val, maxc), vx, y, 10, col || INK, 700); y += lh * U; }; }
+function scanLine(R, FS) { const k = (FS.anim % 1.8) / 1.8, y = R.y + R.h * k; ctx.fillStyle = A; ctx.globalAlpha = 0.55; ctx.fillRect(R.x, y, R.w, Math.max(1, U)); ctx.globalAlpha = 1; }
+function trStatus(tr, FS) { const st = FS.video ? obsAt(tr, FS.tt).st : tr.st; const s = stText(st); return s ? s[0] : 'ACQUIRING'; }
 function targetCard(FS, R, wide) {
   const I = FS.tgtInfo || {acquired: false}, d = FS.tgt, acq = I.acquired;
   frameRect(R, d ? A : 'rgba(255,255,255,0.16)');
   const y = R.y + 20 * U;
   T(d ? 'WATCHLIST HIT // PRIORITY 1' : acq ? 'WATCHLIST // SIGNAL LOST' : 'WATCHLIST // SCANNING', R.x + 12 * U, y, 11, d ? A : WARN, 700);
-  const G = cardGeom(R, wide, y);
+  const G = cardGeom(R, wide, y, 128 * U);
   if (d && FS.src) zoomInto(FS, d, G.img);
   else if (I.track && I.track.thumb) { thumbInto(FS, I.track, G.img); ctx.fillStyle = 'rgba(0,0,0,0.5)'; ctx.fillRect(G.img.x, G.img.y, G.img.w, G.img.h); T('SIGNAL LOST', G.img.x + G.img.w / 2, G.img.y + G.img.h / 2 + 4 * U, 11, WARN, 700, 'center'); }
   else { emptyImg(G.img, 'AWAITING MATCH'); scanLine(G.img, FS); }
@@ -672,30 +754,33 @@ function targetCard(FS, R, wide) {
   row('PLATE', (x, yy) => { const pl = I.track && I.track.plate && I.track.plate.text; if (pl && !FS.hideText) T(`${pl} // MATCH`, x, yy, 10, WARN, 700); else { const w = blocks(x, yy, 10, 7, INK); T(' MASKED // MATCH', x + w, yy, 10, INK, 700); } });
   row('ACTIVITY', (S.activity || '').toUpperCase());
   row('TRACKED', acq ? `${fmtTrk(I.tracked)}  READS ${I.reads}` : '--:--.-  READS 0');
-  row('STATUS', d ? (d.st && d.st.label !== 'MOVING' && d.st.label !== 'ACQUIRING' ? 'ACTIVE // STATIONARY' : 'ACTIVE // FOLLOWING') : acq ? 'LOST // REACQUIRING' : 'AWAITING MATCH', d ? A : acq ? WARN : DIM);
+  row('STATUS', d ? (d.st && d.st.label !== 'MOVING' ? 'ACTIVE // STATIONARY' : 'ACTIVE // FOLLOWING') : acq ? 'LOST // REACQUIRING' : 'AWAITING MATCH', d ? A : acq ? WARN : DIM);
 }
-function scanLine(R, FS) { const k = (FS.anim % 1.8) / 1.8, y = R.y + R.h * k; ctx.fillStyle = A; ctx.globalAlpha = 0.55; ctx.fillRect(R.x, y, R.w, Math.max(1, U)); ctx.globalAlpha = 1; }
-function trStatus(tr, FS) { const st = FS.video ? obsAt(tr, FS.tt).st : tr.st; const s = stText(st); return s ? s[0] : 'ACQUIRING'; }
 function scanCard(FS, R, wide) {
   const tr = FS.last, d = tr ? FS.tracks.find(x => x.tr === tr) : null;
   frameRect(R, 'rgba(255,255,255,0.18)');
   const y = R.y + 20 * U;
   T('LPR // LAST READ', R.x + 12 * U, y, 11, tr ? A : WARN, 700);
-  T(`READS ${pad(FS.counts.reads)}`, R.x + R.w - 12 * U, y, 9.5, DIM, 400, 'right');
-  const G = cardGeom(R, wide, y);
-  if (d && FS.src) zoomInto(FS, d, G.img); else if (tr && tr.thumb) thumbInto(FS, tr, G.img); else { emptyImg(G.img, 'AWAITING READ'); scanLine(G.img, FS); }
+  const mc = tr && vehName(tr, FS) ? idConf(tr, FS) : 0;
+  T(mc ? `MATCH ${Math.round(mc * 100)}%` : `READS ${pad(FS.counts.reads)}`, R.x + R.w - 12 * U, y, 9, mc ? IDC : DIM, 700, 'right');
+  const G = cardGeom(R, wide, y, 128 * U);
+  if (tr && tr.thumb && tr.thumb.width) thumbInto(FS, tr, G.img); else if (d && FS.src) zoomInto(FS, d, G.img); else { emptyImg(G.img, 'AWAITING READ'); scanLine(G.img, FS); }
   corners(G.img, 12 * U, tr ? INK : FAINT, 1.6 * U);
+  const named = tr ? vehName(tr, FS) : '', name = tr ? vehTitle(tr, FS) : 'SCANNING';
+  let ny = G.fy - 2 * U;
+  T(clip(name, Math.floor((G.fr - G.fx) / (8.6 * U))), G.fx, ny, 14, tr ? INK : DIM, 700);
+  const sub = !tr ? '' : named ? [vehColor(tr, FS), vehBody(tr, FS)].filter(Boolean).join(' · ') : idOn(tr, FS) && tr.at ? `MODEL // ${UNRES}` : S.attrOn ? 'IDENTIFYING' : '';
+  ny += 15 * U; T(clip(sub || ' ', Math.floor((G.fr - G.fx) / (5.8 * U))), G.fx, ny, 9.5, named ? IDC : DIM, named ? 700 : 400);
   const pl = tr && tr.plate && tr.plate.text && tr.plate.t != null && tr.plate.t <= FS.tt + 1e-6 ? tr.plate : null;
-  const py = G.fy - 6 * U, pw = Math.min(196 * U, G.fr - G.fx), ph = 30 * U;
-  ctx.fillStyle = pl ? 'rgba(255,255,255,0.06)' : 'rgba(255,255,255,0.03)'; ctx.fillRect(G.fx, py - ph + 9 * U, pw, ph);
-  ctx.strokeStyle = pl ? INK : FAINT; ctx.lineWidth = 1.4 * U; ctx.strokeRect(G.fx, py - ph + 9 * U, pw, ph);
-  if (pl && !FS.hideText) T(pl.text, G.fx + pw / 2, py + 2 * U, 18, INK, 700, 'center');
-  else if (pl) { const n = 7, w = n * 16 * U * 0.62; blocks(G.fx + (pw - w) / 2, py + 1 * U, 16, n, INK); }
-  else T(tr ? 'NO READ' : 'SCANNING', G.fx + pw / 2, py - 1 * U, 11, DIM, 700, 'center');
-  const row = rows({fx: G.fx, fy: G.fy + 30 * U, fr: G.fr});
-  row('VEHICLE', tr ? `${tr.clsName || 'CAR'} // ${tr.color || 'UNRESOLVED'}` : '--');
+  const py = ny + 26 * U, pw = Math.min(180 * U, G.fr - G.fx), ph = 26 * U;
+  ctx.fillStyle = pl ? 'rgba(255,255,255,0.06)' : 'rgba(255,255,255,0.03)'; ctx.fillRect(G.fx, py - ph + 8 * U, pw, ph);
+  ctx.strokeStyle = pl ? INK : FAINT; ctx.lineWidth = 1.4 * U; ctx.strokeRect(G.fx, py - ph + 8 * U, pw, ph);
+  if (pl && !FS.hideText) T(pl.text, G.fx + pw / 2, py + 1 * U, 16, INK, 700, 'center');
+  else if (pl) { const n = 7, w = n * 14 * U * 0.62; blocks(G.fx + (pw - w) / 2, py, 14, n, INK); }
+  else T(tr ? 'NO PLATE READ' : 'SCANNING', G.fx + pw / 2, py - 2 * U, 10, DIM, 700, 'center');
+  if (pl) T(`CONF ${pl.conf.toFixed(2)}`, G.fx + pw + 10 * U, py - 2 * U, 9, WARN, 700);
+  const row = rows({fx: G.fx, fy: py + 24 * U, fr: G.fr}, 15);
   row('STATUS', tr ? trStatus(tr, FS) : '--');
-  row('CONF', pl ? pl.conf.toFixed(2) : '--', pl ? WARN : DIM);
   row('READ AT', tr ? hhmmss(FS.wall(pl ? pl.t : tr.readT)) : '--:--:--');
   row('UNIT ID', tr ? `VEH ${pad(tr.num)}` : '--');
 }
@@ -725,12 +810,13 @@ function drawReads(FS, R) {
     const cx = R.x + (i % 2) * (cw + g), cy = top + Math.floor(i / 2) * (ch + textH + g * 0.5), cell = {x: cx, y: cy, w: cw, h: ch}, tr = FS.reads[i];
     if (!tr) { emptyImg(cell, 'AWAITING READ'); continue; }
     thumbInto(FS, tr, cell);
-    ctx.strokeStyle = 'rgba(255,255,255,0.22)'; ctx.lineWidth = 1; ctx.strokeRect(cx + 0.5, cy + 0.5, cw - 1, ch - 1);
+    ctx.strokeStyle = vehName(tr, FS) ? 'rgba(127,220,255,0.7)' : 'rgba(255,255,255,0.22)'; ctx.lineWidth = 1; ctx.strokeRect(cx + 0.5, cy + 0.5, cw - 1, ch - 1);
     const maxc = Math.floor(cw / (5.75 * U));
-    let ty = cy + ch + 14 * U; T(clip(`${tr.clsName || 'CAR'} // ${tr.color || 'UNRESOLVED'}`, maxc), cx, ty, 9.5, INK, 700);
+    let ty = cy + ch + 14 * U; T(clip(vehTitle(tr, FS), maxc), cx, ty, 9.5, INK, 700);
     ty += 13 * U;
     const pl = tr.plate && tr.plate.text && tr.plate.t != null && tr.plate.t <= FS.tt + 1e-6;
-    T(clip(trStatus(tr, FS), pl ? Math.max(6, maxc - 9) : maxc), cx, ty, 8.5, DIM);
+    const st = trStatus(tr, FS), l2 = [vehName(tr, FS) ? vehColor(tr, FS) : '', st.split(' ~')[0]].filter(Boolean).join(' // ');
+    T(clip(l2, pl ? Math.max(6, maxc - 9) : maxc), cx, ty, 8.5, DIM);
     if (pl) { if (FS.hideText) blocks(cx + cw - 7 * 8.5 * U * 0.62, ty, 8.5, 7, WARN); else T(tr.plate.text, cx + cw, ty, 8.5, WARN, 700, 'right'); }
     ty += 12.5 * U; T(clip(`${hhmmss(FS.wall(tr.readT))} // VEH ${pad(tr.num)}`, maxc), cx, ty, 8, FAINT);
   }
@@ -802,26 +888,50 @@ const tzC = {k: -1, v: ''};
 function tzAbbr(d) { const k = Math.floor(d.getTime() / 3600000); if (k !== tzC.k) { tzC.k = k; try { tzC.v = new Intl.DateTimeFormat('en-US', {timeZoneName: 'short'}).formatToParts(d).find(p => p.type === 'timeZoneName').value; } catch (e) { tzC.v = 'LOCAL'; } } return tzC.v; }
 
 /* ---------- AI worker client ---------- */
-const AI = {w: null, ready: false, plates: false, p: null, seq: 0, cb: new Map(), err: null, prog: {}};
-const TOTAL_MB = 35.1;
+const AI = {w: null, w2: null, url: null, ready: false, plates: false, attr: false, p: null, seq: 0, cb: new Map(), err: null, attrErr: null, prog: {}};
+const workerURL = () => AI.url || (AI.url = URL.createObjectURL(new Blob([$('#wsrc').textContent], {type: 'text/javascript'})));
+const enginePayload = () => ({ver: VER, base: new URL('./', location.href).href, threads: self.crossOriginIsolated ? Math.min(4, navigator.hardwareConcurrency || 2) : 1});
+function settle(m) {
+  if (m.type === 'result') { const c = AI.cb.get(m.id); AI.cb.delete(m.id); if (c) c.res(m); return true; }
+  if (m.type === 'error' && m.id != null && AI.cb.has(m.id)) { const c = AI.cb.get(m.id); AI.cb.delete(m.id); c.rej(new Error(m.message)); return true; }
+  return false;
+}
+// The identity model gets its own worker (a second CPU core), so live tracking never waits on it.
+function startAttrWorker() {
+  if (AI.w2 || !S.attrOn) return;
+  let w; try { w = new Worker(workerURL()); } catch (e) { AI.attrErr = String(e.message || e); return; }
+  AI.w2 = w; AI.attrErr = null;
+  w.onmessage = e => {
+    const m = e.data; if (settle(m)) return;
+    if (m.type === 'progress') { AI.prog[m.label] = m.got; uiAI(); }
+    else if (m.type === 'ready' && m.what === 'attr') { AI.attr = true; onAttrReady(); uiAI(); }
+    else if (m.type === 'error') { AI.attrErr = m.message; console.warn('ID model', m.message); uiAI(); }
+  };
+  w.onerror = e => { AI.attrErr = e.message || 'ID engine stopped'; uiAI(); };
+  w.postMessage(Object.assign({type: 'initAttr', engineLabel: 'engine2'}, enginePayload()));
+}
+function attrReq(ajobs) {
+  return new Promise((res, rej) => {
+    if (!AI.w2) { rej(new Error('ID model not loaded')); return; }
+    const id = ++AI.seq; AI.cb.set(id, {res, rej});
+    AI.w2.postMessage({type: 'detect', id, jobs: [], attr: ajobs.map(a => ({aid: a.aid, data: a.data}))}, ajobs.map(a => a.data.buffer));
+  });
+}
+const totalMB = () => S.attrOn ? 118 : 33.5;
 function ensureAI() {
   if (AI.p) return AI.p;
   AI.p = new Promise((res, rej) => {
     let w;
-    try { w = new Worker(URL.createObjectURL(new Blob([$('#wsrc').textContent], {type: 'text/javascript'}))); } catch (e) { AI.err = String(e.message || e); rej(e); return; }
+    try { w = new Worker(workerURL()); } catch (e) { AI.err = String(e.message || e); rej(e); return; }
     AI.w = w;
     w.onmessage = e => {
-      const m = e.data;
+      const m = e.data; if (settle(m)) return;
       if (m.type === 'progress') { AI.prog[m.label] = m.got; uiAI(); }
-      else if (m.type === 'ready') { if (m.what === 'objects') { AI.ready = true; res(); } else AI.plates = true; uiAI(); }
-      else if (m.type === 'result') { const c = AI.cb.get(m.id); AI.cb.delete(m.id); if (c) c.res(m); }
-      else if (m.type === 'error') {
-        if (m.id != null && AI.cb.has(m.id)) { const c = AI.cb.get(m.id); AI.cb.delete(m.id); c.rej(new Error(m.message)); }
-        else { AI.err = m.message; if (!AI.ready) rej(new Error(m.message)); uiAI(); }
-      }
+      else if (m.type === 'ready') { if (m.what === 'objects') { AI.ready = true; res(); } else if (m.what === 'plates') { AI.plates = true; startAttrWorker(); } uiAI(); }
+      else if (m.type === 'error') { AI.err = m.message; if (!AI.ready) rej(new Error(m.message)); uiAI(); }
     };
     w.onerror = e => { AI.err = e.message || 'The AI engine stopped'; if (!AI.ready) rej(new Error(AI.err)); uiAI(); };
-    w.postMessage({type: 'init', base: new URL('./', location.href).href, threads: self.crossOriginIsolated ? Math.min(4, navigator.hardwareConcurrency || 2) : 1});
+    w.postMessage(Object.assign({type: 'init'}, enginePayload()));
   });
   AI.p.catch(() => {});
   return AI.p;
@@ -829,17 +939,18 @@ function ensureAI() {
 function detectReq(img, lb, jobs) {
   return new Promise((res, rej) => {
     const id = ++AI.seq; AI.cb.set(id, {res, rej});
-    const msg = {type: 'detect', id, jobs: jobs.map(j => ({jid: j.jid, data: j.data, w: j.w, h: j.h}))}, tr = jobs.map(j => j.data.buffer);
+    const msg = {type: 'detect', id, jobs: jobs.map(j => ({jid: j.jid, data: j.data, w: j.w, h: j.h})), attr: []};
+    const tr = jobs.map(j => j.data.buffer);
     if (img) { msg.img = {data: img.data, w: img.width, h: img.height}; msg.lb = lb; tr.push(img.data.buffer); }
     AI.w.postMessage(msg, tr);
   });
 }
-const aiMB = () => Object.values(AI.prog).reduce((a, b) => a + b, 0) / 1048576;
+const aiMB = () => Object.entries(AI.prog).reduce((a, [k, v]) => k === 'engine2' ? a : a + v, 0) / 1048576;
 
 /* ---------- capture ---------- */
 const mk = () => document.createElement('canvas');
-const cv = {det: mk(), small: mk(), snap: mk(), crop: mk(), tiny: mk()};
-const X = {det: cv.det.getContext('2d', {willReadFrequently: true}), small: cv.small.getContext('2d', {willReadFrequently: true}), snap: cv.snap.getContext('2d'), crop: cv.crop.getContext('2d', {willReadFrequently: true}), tiny: cv.tiny.getContext('2d', {willReadFrequently: true})};
+const cv = {det: mk(), small: mk(), snap: mk(), crop: mk(), tiny: mk(), q: mk(), a: mk(), j: mk()};
+const X = {det: cv.det.getContext('2d', {willReadFrequently: true}), small: cv.small.getContext('2d', {willReadFrequently: true}), snap: cv.snap.getContext('2d'), crop: cv.crop.getContext('2d', {willReadFrequently: true}), tiny: cv.tiny.getContext('2d', {willReadFrequently: true}), q: cv.q.getContext('2d', {willReadFrequently: true}), a: cv.a.getContext('2d', {willReadFrequently: true}), j: cv.j.getContext('2d')};
 function capture(src, sw, sh, long, live) {
   const s = long / Math.max(sw, sh), nw = Math.round(sw * s), nh = Math.round(sh * s), W = Math.ceil(nw / 32) * 32, H = Math.ceil(nh / 32) * 32, dx = (W - nw) >> 1, dy = (H - nh) >> 1;
   if (cv.det.width !== W || cv.det.height !== H) { cv.det.width = W; cv.det.height = H; }
@@ -848,34 +959,35 @@ function capture(src, sw, sh, long, live) {
   const gs = 192 / Math.max(sw, sh), gw = Math.max(16, Math.round(sw * gs)), gh = Math.max(16, Math.round(sh * gs));
   if (cv.small.width !== gw || cv.small.height !== gh) { cv.small.width = gw; cv.small.height = gh; }
   X.small.drawImage(cv.det, dx, dy, nw, nh, 0, 0, gw, gh);
-  const small = X.small.getImageData(0, 0, gw, gh).data, gray = new Float32Array(gw * gh);
-  for (let i = 0, j = 0; i < gray.length; i++, j += 4) gray[i] = small[j] * 0.299 + small[j + 1] * 0.587 + small[j + 2] * 0.114;
+  const small = X.small.getImageData(0, 0, gw, gh).data, gray = new Float32Array(gw * gh), hist = new Uint32Array(64);
+  for (let i = 0, j = 0; i < gray.length; i++, j += 4) { const v = small[j] * 0.299 + small[j + 1] * 0.587 + small[j + 2] * 0.114; gray[i] = v; hist[Math.min(63, v >> 2)]++; }
+  let acc = 0, l90 = 1; for (let i = 0; i < 64; i++) { acc += hist[i]; if (acc >= gray.length * 0.9) { l90 = (i * 4 + 2) / 255; break; } }
   let cropSrc = src, cw = sw, ch = sh;
   if (live) { const k = Math.min(1, 1920 / Math.max(sw, sh)); cw = Math.round(sw * k); ch = Math.round(sh * k); if (cv.snap.width !== cw || cv.snap.height !== ch) { cv.snap.width = cw; cv.snap.height = ch; } X.snap.drawImage(src, 0, 0, sw, sh, 0, 0, cw, ch); cropSrc = cv.snap; }
   const f = (Math.max(sw, sh) / 2) / Math.tan((FOV[S.lens] || 68) * Math.PI / 360);
-  return {img, lb: {s, dx, dy, sw, sh}, small, gray, gw, gh, cropSrc, cw, ch, sw, sh, f, gpsV: null};
+  return {img, lb: {s, dx, dy, sw, sh}, small, gray, gw, gh, cropSrc, cw, ch, sw, sh, f, gpsV: null, l90, ego: null, dt: 0};
 }
 
 /* ---------- camera motion (block matching) ---------- */
 function half(g, w, h) { const hw = w >> 1, hh = h >> 1, o = new Float32Array(hw * hh); for (let y = 0; y < hh; y++) for (let x = 0; x < hw; x++) { const i = 2 * y * w + 2 * x; o[y * hw + x] = (g[i] + g[i + 1] + g[i + w] + g[i + w + 1]) * 0.25; } return o; }
 function bstat(g, w, x0, y0, n) { let s = 0, s2 = 0; for (let y = y0; y < y0 + n; y++) for (let x = x0; x < x0 + n; x++) { const v = g[y * w + x]; s += v; s2 += v * v; } const m = s / (n * n); return [m, s2 / (n * n) - m * m]; }
-function zsad(A, B, w, ax, ay, bx, by, n, ma) {
+function zsad(Aa, B, w, ax, ay, bx, by, n, ma) {
   let sb = 0; for (let y = 0; y < n; y++) { const r = (by + y) * w + bx; for (let x = 0; x < n; x++) sb += B[r + x]; }
   const mb = sb / (n * n); let c = 0;
-  for (let y = 0; y < n; y++) { const ra = (ay + y) * w + ax, rb = (by + y) * w + bx; for (let x = 0; x < n; x++) { const d = (A[ra + x] - ma) - (B[rb + x] - mb); c += d < 0 ? -d : d; } }
+  for (let y = 0; y < n; y++) { const ra = (ay + y) * w + ax, rb = (by + y) * w + bx; for (let x = 0; x < n; x++) { const d = (Aa[ra + x] - ma) - (B[rb + x] - mb); c += d < 0 ? -d : d; } }
   return c;
 }
-function coarse(A, B, w, h, x0, y0, n, R) {
+function coarse(Aa, B, w, h, x0, y0, n, R) {
   if (x0 < 0 || y0 < 0 || x0 + n > w || y0 + n > h) return null;
-  const ma = bstat(A, w, x0, y0, n)[0], cs = []; let best = 1e18, bx = 0, by = 0;
-  for (let dy = -R; dy <= R; dy++) for (let dx = -R; dx <= R; dx++) { const X0 = x0 + dx, Y0 = y0 + dy; if (X0 < 0 || Y0 < 0 || X0 + n > w || Y0 + n > h) continue; const c = zsad(A, B, w, x0, y0, X0, Y0, n, ma); cs.push(c, dx, dy); if (c < best) { best = c; bx = dx; by = dy; } }
+  const ma = bstat(Aa, w, x0, y0, n)[0], cs = []; let best = 1e18, bx = 0, by = 0;
+  for (let dy = -R; dy <= R; dy++) for (let dx = -R; dx <= R; dx++) { const X0 = x0 + dx, Y0 = y0 + dy; if (X0 < 0 || Y0 < 0 || X0 + n > w || Y0 + n > h) continue; const c = zsad(Aa, B, w, x0, y0, X0, Y0, n, ma); cs.push(c, dx, dy); if (c < best) { best = c; bx = dx; by = dy; } }
   if (Math.abs(bx) >= R || Math.abs(by) >= R) return null;
   let second = 1e18; for (let i = 0; i < cs.length; i += 3) if ((Math.abs(cs[i + 1] - bx) > 2 || Math.abs(cs[i + 2] - by) > 2) && cs[i] < second) second = cs[i];
   return best > 0.92 * second ? null : [bx, by];
 }
-function refine(A, B, w, h, x0, y0, n, ex, ey, R) {
-  const ma = bstat(A, w, x0, y0, n)[0]; let best = 1e18, bx = ex, by = ey;
-  for (let dy = ey - R; dy <= ey + R; dy++) for (let dx = ex - R; dx <= ex + R; dx++) { const X0 = x0 + dx, Y0 = y0 + dy; if (X0 < 0 || Y0 < 0 || X0 + n > w || Y0 + n > h) continue; const c = zsad(A, B, w, x0, y0, X0, Y0, n, ma); if (c < best) { best = c; bx = dx; by = dy; } }
+function refine(Aa, B, w, h, x0, y0, n, ex, ey, R) {
+  const ma = bstat(Aa, w, x0, y0, n)[0]; let best = 1e18, bx = ex, by = ey;
+  for (let dy = ey - R; dy <= ey + R; dy++) for (let dx = ex - R; dx <= ex + R; dx++) { const X0 = x0 + dx, Y0 = y0 + dy; if (X0 < 0 || Y0 < 0 || X0 + n > w || Y0 + n > h) continue; const c = zsad(Aa, B, w, x0, y0, X0, Y0, n, ma); if (c < best) { best = c; bx = dx; by = dy; } }
   return best < 1e18 ? [bx, by] : null;
 }
 function fitSim(pts, w, h, dt) {
@@ -963,16 +1075,17 @@ class Scene {
 /* ---------- tracker ---------- */
 const GROUP = {person: 'ped', bicycle: 'bike', car: 'veh', motorcycle: 'veh', bus: 'veh', truck: 'veh', light: 'sig', stop: 'sign'};
 const HREAL = {person: 1.7, bicycle: 1.6, car: 1.55, motorcycle: 1.4, bus: 3.1, truck: 2.0, light: 0.9, stop: 0.75};
-const CLSNAME = {car: 'CAR', truck: 'PICKUP', bus: 'BUS', motorcycle: 'MOTO', person: 'PED', bicycle: 'CYC', light: 'SIG', stop: 'SIGN'};
+const CLSNAME = {car: 'CAR', truck: 'PICKUP', bus: 'BUS', motorcycle: 'MOTORCYCLE', person: 'PED', bicycle: 'CYC', light: 'SIG', stop: 'SIGN'};
 const MIN_NEW = {veh: 0.35, ped: 0.42, sig: 0.33, sign: 0.45, bike: 0.4};
 const majorOf = tr => { let b = null, bs = -1; for (const k in tr.cls) if (tr.cls[k] > bs) { bs = tr.cls[k]; b = k; } return b; };
 class Tracker {
   constructor(o) {
     this.o = o; this.active = []; this.all = []; this.prevT = null; this.seq = 0; this.V = null; this.vs = []; this.reads = [];
     this.num = {veh: 100 + rnd(700), ped: 100 + rnd(700), sig: rnd(60), sign: rnd(40), bike: rnd(60)};
-    this.counts = {veh: 0, ped: 0, sig: 0, sign: 0, bike: 0, plates: 0, reads: 0};
+    this.counts = {veh: 0, ped: 0, sig: 0, sign: 0, bike: 0, plates: 0, reads: 0, ident: 0};
     this.stats = {frames: 0, ego: 0, fwd: 0, motion: 0, cut: 0};
   }
+  drop(tr) { if (this.o.history) return; freeCanvas(tr, 'idc'); if (!this.reads.includes(tr) && !(this.o.keep && this.o.keep(tr))) freeCanvas(tr, 'thumb'); }
   predict(tr, t, ego, prevT) {
     const L = tr.last, dt = t - L.t; let cx = L.x + L.w / 2, cy = L.y + L.h / 2, w = L.w, h = L.h;
     if (ego && ego.ok && L.t === prevT) { cx += ego.a * (cx - 0.5) + ego.tx + tr.rvx * dt; cy += ego.a * (cy - 0.5) + ego.ty + tr.rvy * dt; w *= 1 + ego.a; h *= 1 + ego.a; }
@@ -981,7 +1094,6 @@ class Tracker {
   }
   update(t, dets, ego, C) {
     const prevT = this.prevT, P = this.active.map(tr => this.predict(tr, t, ego, prevT)), pairs = [];
-    this.stats.frames++; if (ego && ego.ok) { this.stats.ego++; if (ego.fwd) this.stats.fwd++; }
     dets = dets.filter(d => GROUP[d.c]).map(d => { const x = clamp(d.x, 0, 1), y = clamp(d.y, 0, 1); return {c: d.c, s: d.s, x, y, w: clamp(d.x + d.w, 0, 1) - x, h: clamp(d.y + d.h, 0, 1) - y}; }).filter(d => d.w > 0.003 && d.h > 0.003);
     for (let i = 0; i < this.active.length; i++) {
       const tr = this.active[i], p = P[i];
@@ -998,7 +1110,8 @@ class Tracker {
     this.vs = [];
     for (const [, i, j] of pairs) { if (uT.has(i) || uD.has(j)) continue; uT.add(i); uD.add(j); this.observe(this.active[i], t, dets[j], ego, prevT, C); }
     const maxAge = this.o.live ? 0.9 : 0.7;
-    this.active = this.active.filter((tr, i) => uT.has(i) || t - tr.last.t <= maxAge);
+    this.stats.frames++; if (ego && ego.ok) { this.stats.ego++; if (ego.fwd) this.stats.fwd++; }
+    this.active = this.active.filter((tr, i) => { const keep = uT.has(i) || t - tr.last.t <= maxAge; if (!keep) this.drop(tr); return keep; });
     for (let j = 0; j < dets.length; j++) { if (uD.has(j)) continue; const d = dets[j], g = GROUP[d.c]; if (d.s >= MIN_NEW[g]) this.spawn(t, d, g); }
     if (this.vs.length >= 2) { const m = median(this.vs); this.V = this.V == null ? m : this.V * 0.7 + m * 0.3; }
     this.prevT = t;
@@ -1007,7 +1120,8 @@ class Tracker {
     const ob = {t, x: d.x, y: d.y, w: d.w, h: d.h, s: d.s, st: null, rng: null, cl: null};
     const tr = {id: ++this.seq, group: g, cls: {[d.c]: d.s}, clsName: CLSNAME[d.c], score: d.s, obs: [ob], last: ob, hits: 1, confirmed: false, num: 0, firstT: t, confT: null,
       vx: 0, vy: 0, vs: 0, rvx: 0, rvy: 0, m: {lat: 0, vy: 0, lon: 0, lonOk: false, close: 0, n: 0, moving: false, flip: 0, movedAt: -1e9, range: null}, st: null,
-      plate: null, plateRel: null, plateTry: -1e9, thumb: null, thumbArea: 0, color: null, light: null, lv: {}, readT: null};
+      plate: null, plateRel: null, plateTry: -1e9, thumb: null, thumbArea: 0, color: null, light: null, lv: {}, readT: null,
+      best: null, ae: null, aw: 0, aeF: null, aeH: null, aeT: null, attrQ: 0, attrRuns: 0, attrBusy: false, aq: null, at: null, idT: null, oe: null};
     if (d.s > 0.7) this.confirm(tr, t);
     this.active.push(tr); if (this.o.history) this.all.push(tr);
     return tr;
@@ -1070,7 +1184,8 @@ class Tracker {
   }
 }
 
-/* ---------- per-frame extras: thumbs, colours, lights, plates ---------- */
+/* ---------- best (sharpest) frame per track ---------- */
+function freeCanvas(tr, k) { const c = tr[k]; if (c) { c.width = 0; c.height = 0; tr[k] = null; } }
 function colorName(d) {
   const counts = {}; let n = 0;
   for (let i = 0; i < d.length; i += 8) {
@@ -1083,16 +1198,56 @@ function colorName(d) {
   if (best === 'BLACK' && bc < n * 0.55) { let alt = null, ac = 0; for (const k in counts) if (k !== 'BLACK' && counts[k] > ac) { ac = counts[k]; alt = k; } if (alt && ac > n * 0.25) best = alt; }
   return best;
 }
-function captureThumb(tr, C) {
-  const b = tr.last, TWd = 240, THd = 150, ar = TWd / THd;
+function sharpness(C, b) {
+  const sx = b.x * C.cw, sy = b.y * C.ch, sw = Math.max(2, b.w * C.cw), sh = Math.max(2, b.h * C.ch), w = Math.min(128, Math.max(32, Math.round(sw))), h = clamp(Math.round(w * sh / sw), 24, 160);
+  cv.q.width = w; cv.q.height = h; X.q.drawImage(C.cropSrc, sx, sy, sw, sh, 0, 0, w, h);
+  const d = X.q.getImageData(0, 0, w, h).data, g = new Float32Array(w * h); let mean = 0;
+  for (let i = 0, j = 0; i < g.length; i++, j += 4) { g[i] = d[j] * 0.299 + d[j + 1] * 0.587 + d[j + 2] * 0.114; mean += g[i]; }
+  mean /= g.length; let s = 0, s2 = 0, n = 0;
+  for (let y = 1; y < h - 1; y++) for (let x = 1; x < w - 1; x++) { const i = y * w + x, l = 4 * g[i] - g[i - 1] - g[i + 1] - g[i - w] - g[i + w]; s += l; s2 += l * l; n++; }
+  return Math.sqrt(Math.max(0, s2 / n - (s / n) ** 2)) / (mean * 0.5 + 20);
+}
+function captureBest(tr, C, q) {
+  const b = tr.last, TWd = 384, THd = 240, ar = TWd / THd;
   let rw = b.w * 1.28 * C.cw, rh = b.h * 1.28 * C.ch; if (rw / rh > ar) rh = rw / ar; else rw = rh * ar; rw = Math.min(rw, C.cw); rh = Math.min(rh, C.ch);
   const rx = clamp((b.x + b.w / 2) * C.cw - rw / 2, 0, C.cw - rw), ry = clamp((b.y + b.h / 2) * C.ch - rh / 2, 0, C.ch - rh);
   if (!tr.thumb) { tr.thumb = mk(); tr.thumb.width = TWd; tr.thumb.height = THd; }
   const g = tr.thumb.getContext('2d', {willReadFrequently: true}); g.drawImage(C.cropSrc, rx, ry, rw, rh, 0, 0, TWd, THd);
   const G = tr.thumbRegion = {x: rx / C.cw, y: ry / C.ch, w: rw / C.cw, h: rh / C.ch}; tr.thumbVBox = {x: b.x, y: b.y, w: b.w, h: b.h}; tr.thumbArea = b.w * C.sw * b.h * C.sh;
-  const bx = (b.x - G.x) / G.w * TWd, by = (b.y - G.y) / G.h * THd, bw = b.w / G.w * TWd, bh = b.h / G.h * THd;
-  const x0 = Math.max(0, Math.floor(bx + bw * 0.2)), x1 = Math.min(TWd, Math.ceil(bx + bw * 0.8)), y0 = Math.max(0, Math.floor(by + bh * 0.48)), y1 = Math.min(THd, Math.ceil(by + bh * 0.82));
-  if (x1 - x0 > 3 && y1 - y0 > 3) tr.color = colorName(g.getImageData(x0, y0, x1 - x0, y1 - y0).data);
+  // identity crop: whole object plus a margin, long side up to 416 px
+  const mx = b.w * 0.08, my = b.h * 0.08, ix = clamp(b.x - mx, 0, 1), iy = clamp(b.y - my, 0, 1), iw = clamp(b.x + b.w + mx, 0, 1) - ix, ih = clamp(b.y + b.h + my, 0, 1) - iy;
+  const pw = iw * C.cw, ph = ih * C.ch, k = Math.min(1.6, 416 / Math.max(pw, ph)), ow = Math.max(16, Math.round(pw * k)), oh = Math.max(16, Math.round(ph * k));
+  if (!tr.idc) tr.idc = mk(); tr.idc.width = ow; tr.idc.height = oh;
+  const ig = tr.idc.getContext('2d', {willReadFrequently: true}); ig.imageSmoothingQuality = 'high'; ig.drawImage(C.cropSrc, ix * C.cw, iy * C.ch, pw, ph, 0, 0, ow, oh);
+  tr.idBox = {x: (b.x - ix) / iw * ow, y: (b.y - iy) / ih * oh, w: b.w / iw * ow, h: b.h / ih * oh}; tr.idVBox = {x: b.x, y: b.y, w: b.w, h: b.h}; tr.idPx = {w: b.w * C.sw, h: b.h * C.sh};
+  tr.best = {q, t: b.t}; tr.scene = C.l90;
+  if (tr.group === 'veh') {
+    // body-panel band: below the windows, above the wheels
+    const x0 = Math.floor(tr.idBox.x + tr.idBox.w * 0.12), x1 = Math.ceil(tr.idBox.x + tr.idBox.w * 0.88), y0 = Math.floor(tr.idBox.y + tr.idBox.h * 0.36), y1 = Math.ceil(tr.idBox.y + tr.idBox.h * 0.74);
+    if (x1 - x0 > 3 && y1 - y0 > 3) {
+      const d = ig.getImageData(x0, y0, x1 - x0, y1 - y0).data; tr.color = colorName(d);
+      // paint statistics: brightness, how much of the panel is clearly colored, and which hue
+      const Ls = [], hb = new Float32Array(24); let sS = 0, n = 0, ns = 0;
+      for (let i = 0; i < d.length; i += 8) {
+        const [H, Sa, V] = hsv(d[i], d[i + 1], d[i + 2]); if (V < 0.1) continue;
+        Ls.push(V); sS += Sa; n++;
+        if (Sa > 0.22 && V > 0.18) { ns++; hb[Math.floor(H / 15) % 24] += Sa; }
+      }
+      if (n > 10) {
+        Ls.sort((p, q2) => p - q2); let hi = 0; for (let k = 1; k < 24; k++) if (hb[k] > hb[hi]) hi = k;
+        tr.px = {L: Ls[Math.floor(Ls.length * 0.6)], S: sS / n, fs: ns / n, hue: hi * 15 + 7.5, scene: C.l90};
+      }
+    }
+  }
+}
+function considerBest(tr, C) {
+  const b = tr.last, bw = b.w * C.sw, bh = b.h * C.sh; if (bw < 20 || bh < 20) return;
+  const cut = b.x < 0.006 || b.y < 0.006 || b.x + b.w > 0.994 || b.y + b.h > 0.994;
+  const size = tr.group === 'veh' ? Math.sqrt(bw * bh) / (0.22 * Math.min(C.sw, C.sh)) : bh / (0.32 * Math.max(C.sw, C.sh));
+  if (tr.best && Math.min(1.6, size) * (cut ? 0.3 : 1) * 3 < tr.best.q) return;
+  const ego = C.ego, mv = ego && ego.ok ? Math.hypot(ego.tx, ego.ty) / Math.max(C.dt, 0.03) : 0, mf = 1 / (1 + 5 * mv);
+  const q = Math.pow(sharpness(C, b), 0.6) * Math.min(1.6, size) * tr.score * (cut ? 0.3 : 1) * mf;
+  if (!tr.best || q > tr.best.q * 1.15) captureBest(tr, C, q);
 }
 function lightState(tr, C) {
   const b = tr.last, sw = Math.max(2, b.w * C.cw), sh = Math.max(2, b.h * C.ch);
@@ -1105,17 +1260,24 @@ function lightState(tr, C) {
   let best = st; for (const k in tr.lv) if (tr.lv[k] > tr.lv[best]) best = k; tr.light = best;
 }
 function postFrame(tk, C, t, live) {
-  let budget = live ? 2 : 8;
+  let budget = live ? 3 : 10;
+  const cand = tk.active.filter(tr => tr.last.t === t && tr.confirmed && (tr.group === 'veh' || tr.group === 'ped' || tr.group === 'bike'));
+  cand.sort((a, b) => (a.best ? 1 : 0) - (b.best ? 1 : 0) || b.last.w * b.last.h - a.last.w * a.last.h);
+  for (const tr of cand) { if (budget <= 0) break; considerBest(tr, C); budget--; }
   for (const tr of tk.active) {
     if (tr.last.t !== t || !tr.confirmed) continue;
     const b = tr.last;
     if (tr.group === 'veh') {
-      const area = b.w * C.sw * b.h * C.sh, inside = b.x > 0.01 && b.x + b.w < 0.99;
-      if (budget > 0 && area > tr.thumbArea * 1.3 && (inside || !tr.thumb)) { captureThumb(tr, C); budget--; }
-      if (tr.readT == null && tr.thumb && b.w * C.sw >= Math.max(48, C.sw * 0.06)) { tr.readT = t; tk.reads.unshift(tr); if (tk.reads.length > 12) tk.reads.length = 12; tk.counts.reads++; }
-    } else if (tr.group === 'sig' && budget > 0 && (!tr.lightT || t - tr.lightT > 0.4)) { lightState(tr, C); tr.lightT = t; budget--; }
+      if (tr.readT == null && tr.thumb && b.w * C.sw >= Math.max(48, C.sw * 0.06)) {
+        tr.readT = t; tk.reads.unshift(tr); tk.counts.reads++;
+        if (tk.reads.length > 12) { const gone = tk.reads.splice(12); if (!tk.o.history) for (const g of gone) if (!tk.active.includes(g)) { freeCanvas(g, 'thumb'); freeCanvas(g, 'idc'); } }
+      }
+    }
+    else if (tr.group === 'sig' && (!tr.lightT || t - tr.lightT > 0.4)) { lightState(tr, C); tr.lightT = t; }
   }
 }
+
+/* ---------- plates ---------- */
 let jid = 0; const jobMeta = new Map();
 function plateJobs(tk, C, t, max, live) {
   if (!AI.plates) return [];
@@ -1148,6 +1310,159 @@ function applyPlates(tk, plates, t) {
   }
 }
 
+/* ---------- on-device identity (TinyCLIP zero-shot) ---------- */
+const Attr = {ready: false, E: null, G: null, dim: 512, loading: null};
+function loadAttrLabels() {
+  if (Attr.loading) return Attr.loading;
+  Attr.loading = (async () => {
+    const [j, b] = await Promise.all([fetch(`models/attr_labels.json?v=${VER}`).then(r => r.json()), fetch(`models/attr_text.bin?v=${VER}`).then(r => r.arrayBuffer())]);
+    Attr.G = {}; for (const g of j.groups) Attr.G[g.name] = g; Attr.dim = j.dim; Attr.E = new Float32Array(b); Attr.ready = true;
+  })().catch(e => { Attr.loading = null; console.warn('labels', e); });
+  return Attr.loading;
+}
+function onAttrReady() { loadAttrLabels(); }
+function unit(v) { if (!v) return null; let n = 0; for (let i = 0; i < v.length; i++) n += v[i] * v[i]; n = Math.sqrt(n); if (!n) return null; const o = new Float32Array(v.length); for (let i = 0; i < v.length; i++) o[i] = v[i] / n; return o; }
+function probs(name, e, allow) {
+  const g = Attr.G[name], D = Attr.dim, E = Attr.E, z = new Float32Array(g.count); let mx = -1e9;
+  for (let i = 0; i < g.count; i++) { if (allow && !allow(g.labels[i])) { z[i] = NaN; continue; } let s = 0; const o = (g.offset + i) * D; for (let k = 0; k < D; k++) s += E[o + k] * e[k]; z[i] = s * 100; if (z[i] > mx) mx = z[i]; }
+  let sum = 0; for (let i = 0; i < g.count; i++) { z[i] = isNaN(z[i]) ? 0 : Math.exp(z[i] - mx); sum += z[i]; }
+  for (let i = 0; i < g.count; i++) z[i] /= sum || 1;
+  return z;
+}
+function top2(p) { let a = 0, b = -1; for (let i = 1; i < p.length; i++) { if (p[i] > p[a]) { b = a; a = i; } else if (b < 0 || p[i] > p[b]) b = i; } return [a, b]; }
+const BODY_OK = {car: ['SEDAN', 'SUV', 'PICKUP', 'MINIVAN', 'HATCHBACK', 'COUPE', 'SPORTS CAR', 'CONVERTIBLE', 'WAGON', 'VAN'], truck: ['PICKUP', 'VAN', 'BOX TRUCK', 'SEMI', 'SUV'], bus: ['BUS'], motorcycle: ['MOTORCYCLE']};
+const ACHRO = {WHITE: 1, SILVER: 1, GRAY: 1, BLACK: 1};
+const AMU = {WHITE: 0.95, SILVER: 0.76, GRAY: 0.55, BLACK: 0.22}, ASD = {WHITE: 0.1, SILVER: 0.09, GRAY: 0.12, BLACK: 0.12};
+const BODY_PRIOR = {SUV: 0.42, SEDAN: 0.24, PICKUP: 0.12, HATCHBACK: 0.06, MINIVAN: 0.04, VAN: 0.04, COUPE: 0.03, WAGON: 0.02, 'SPORTS CAR': 0.01, CONVERTIBLE: 0.01, 'BOX TRUCK': 0.03, SEMI: 0.03, BUS: 0.03, MOTORCYCLE: 0.03};
+const RARE = {FERRARI: 1, MCLAREN: 1, LAMBORGHINI: 1, 'ROLLS-ROYCE': 1, BENTLEY: 1, MASERATI: 1, LUCID: 1, POLESTAR: 1, SMART: 1, PONTIAC: 1, HUMMER: 1, SCION: 1, 'ALFA ROMEO': 1, FIAT: 1, JAGUAR: 1};
+const FAM = {RED: 'r', MAROON: 'r', ORANGE: 'o', BROWN: 'o', GOLD: 'y', YELLOW: 'y', BEIGE: 'y', GREEN: 'g', BLUE: 'b', NAVY: 'b', PURPLE: 'p'};
+const TFAM = {RED: 'r', PINK: 'p', ORANGE: 'o', BROWN: 'o', BEIGE: 'y', YELLOW: 'y', GREEN: 'g', BLUE: 'b', NAVY: 'b', PURPLE: 'p'};
+const TFAM_DEF = {r: x => 'RED', o: x => x.L < 0.45 ? 'BROWN' : 'ORANGE', y: x => x.L < 0.45 ? 'BROWN' : x.S < 0.3 ? 'BEIGE' : 'YELLOW', g: x => 'GREEN', b: x => x.L < 0.35 ? 'NAVY' : 'BLUE', p: x => 'PURPLE'};
+const hueFam = h => h < 12 || h >= 330 ? 'r' : h < 40 ? 'o' : h < 70 ? 'y' : h < 170 ? 'g' : h < 265 ? 'b' : 'p';
+function famColor(f, px) { const dark = px.L < 0.38; return f === 'r' ? (dark ? 'MAROON' : 'RED') : f === 'o' ? (px.L < 0.5 ? 'BROWN' : 'ORANGE') : f === 'y' ? (px.L < 0.45 ? 'BROWN' : px.S < 0.3 ? 'BEIGE' : 'YELLOW') : f === 'g' ? 'GREEN' : f === 'b' ? (dark ? 'NAVY' : 'BLUE') : 'PURPLE'; }
+function vehAllowed(l, maj) { if (maj === 'motorcycle') return l.body === 'MOTORCYCLE'; if (maj === 'bus') return l.body === 'BUS'; if (maj === 'truck') return l.body !== 'MOTORCYCLE' && l.body !== 'BUS'; return !['BUS', 'SEMI', 'BOX TRUCK', 'MOTORCYCLE', 'TRUCK'].includes(l.body); }
+function resolveVeh(tr) {
+  const e = unit(tr.ae); if (!e || !Attr.ready) return;
+  const maj = majorOf(tr), ok = BODY_OK[maj];
+  // body type: CLIP likelihoods times how common each body style is on US roads
+  const BL = Attr.G.body.labels, pb = probs('body', e, ok ? l => ok.includes(l) : null);
+  for (let i = 0; i < pb.length; i++) pb[i] *= Math.sqrt(BODY_PRIOR[BL[i]] || 0.02);
+  const body = BL[top2(pb)[0]];
+  const pc = probs('color', e), CL = Attr.G.color.labels, [c1] = top2(pc); let color = CL[c1]; const cp = pc[c1];
+  const px = tr.px;
+  if (px) {
+    // Paint: the pixels decide colored vs neutral and the hue; CLIP only refines the shade.
+    if (px.fs >= 0.18) {
+      const fam = hueFam(px.hue); color = famColor(fam, px);
+      if (fam === 'y' || fam === 'o') { let best = null, bp = 0; CL.forEach((c, i) => { if (FAM[c] === fam && pc[i] > bp) { bp = pc[i]; best = c; } }); if (best && bp >= 0.1) color = best; }
+    } else if (!(px.fs >= 0.08 && !ACHRO[color] && cp >= 0.5)) {
+      // neutral paint: CLIP's white/silver/gray/black odds times how bright the panels are against the scene
+      const nb = px.L / Math.max(0.3, px.scene); let bs = -1;
+      for (const c in AMU) { const z = (nb - AMU[c]) / ASD[c], sc = Math.max(0.02, pc[CL.indexOf(c)]) * Math.exp(-0.5 * z * z); if (sc > bs) { bs = sc; color = c; } }
+    }
+  }
+  // make and model: only named when the model is sure AND agrees with the body type it sees; otherwise brand only, otherwise nothing
+  const VL = Attr.G.vehicle.labels, pv = probs('vehicle', e, l => vehAllowed(l, maj));
+  let sum = 0; for (let i = 0; i < pv.length; i++) { if (RARE[VL[i].make]) pv[i] *= 0.35; sum += pv[i]; }
+  for (let i = 0; i < pv.length; i++) pv[i] /= sum || 1;
+  const [v1, v2] = top2(pv), L = VL[v1], p1 = pv[v1], p2 = v2 >= 0 ? pv[v2] : 0;
+  let make = '', model = '', mmP = 0;
+  if (!L.make) { if (p1 >= 0.93) { model = L.model; mmP = p1; } }
+  else if (p1 >= 0.65 && p1 - p2 >= 0.35 && L.body === body) { make = L.make; model = L.model; mmP = p1; }
+  if (!model) {
+    const mp = {}; VL.forEach((l, i) => { if (l.make) mp[l.make] = (mp[l.make] || 0) + pv[i]; });
+    const ms = Object.entries(mp).sort((a, b) => b[1] - a[1]);
+    if (ms.length && ms[0][1] >= 0.8 && (ms[1] ? ms[1][1] : 0) <= 0.12) { make = ms[0][0]; mmP = ms[0][1]; }
+  }
+  tr.at = {color, body: model && L.make ? L.body : body, make, model, mmP};
+}
+function resolvePed(tr) {
+  if (!Attr.ready) return;
+  const out = {}, ef = unit(tr.aeF), eh = unit(tr.aeH), et = unit(tr.aeT);
+  if (ef) { const p = probs('gender', ef), [a] = top2(p); if (p[a] >= 0.72) out.gender = Attr.G.gender.labels[a]; }
+  if (eh) { const p = probs('hair', eh), [a] = top2(p); if (p[a] >= 0.5) out.hair = Attr.G.hair.labels[a]; }
+  if (et) {
+    const p = probs('top', et), TL = Attr.G.top.labels, [a] = top2(p); let top = p[a] >= 0.6 ? TL[a] : '';
+    const x = tr.tpx;
+    if (x) {
+      if (x.fs >= 0.3) { const fam = hueFam(x.hue); let best = null, bp = 0; TL.forEach((c, i) => { if (TFAM[c] === fam && p[i] > bp) { bp = p[i]; best = c; } }); top = best && bp >= 0.04 ? best : TFAM_DEF[fam](x); }
+      else if (x.fs < 0.12) { const nb = x.L / Math.max(0.3, x.scene); top = nb < 0.3 ? 'BLACK' : nb > 0.78 ? 'WHITE' : 'GRAY'; }
+    }
+    if (top) out.top = top + ' TOP';
+  }
+  tr.at = out;
+}
+let aidSeq = 0; const attrMeta = new Map();
+// Brightness / colored-fraction / hue of a region, the same statistics the car paint check uses.
+function regionPx(c, x, y, w, h, scene) {
+  x = Math.max(0, Math.floor(x)); y = Math.max(0, Math.floor(y)); w = Math.min(c.width - x, Math.ceil(w)); h = Math.min(c.height - y, Math.ceil(h)); if (w < 4 || h < 4) return null;
+  const d = c.getContext('2d', {willReadFrequently: true}).getImageData(x, y, w, h).data, Ls = [], hb = new Float32Array(24); let sS = 0, n = 0, ns = 0;
+  for (let i = 0; i < d.length; i += 8) { const [H, Sa, V] = hsv(d[i], d[i + 1], d[i + 2]); if (V < 0.06) continue; Ls.push(V); sS += Sa; n++; if (Sa > 0.22 && V > 0.18) { ns++; hb[Math.floor(H / 15) % 24] += Sa; } }
+  if (n < 10) return null; Ls.sort((a, b) => a - b); let hi = 0; for (let k = 1; k < 24; k++) if (hb[k] > hb[hi]) hi = k;
+  return {L: Ls[Math.floor(Ls.length * 0.5)], S: sS / n, fs: ns / n, hue: hi * 15 + 7.5, scene: scene || 0.85};
+}
+function letterbox224(srcCanvas, sx, sy, sw, sh) {
+  cv.a.width = 224; cv.a.height = 224; X.a.fillStyle = 'rgb(124,116,104)'; X.a.fillRect(0, 0, 224, 224);
+  const s = 224 / Math.max(sw, sh), w = Math.max(1, Math.round(sw * s)), h = Math.max(1, Math.round(sh * s));
+  X.a.imageSmoothingQuality = 'high'; X.a.drawImage(srcCanvas, sx, sy, sw, sh, (224 - w) >> 1, (224 - h) >> 1, w, h);
+  return X.a.getImageData(0, 0, 224, 224).data;
+}
+// A track is "identified" once, the first time it gets something worth showing.
+const tOf = (now, tr) => typeof now === 'function' ? now(tr) : now;
+function hasId(tr) { const a = tr.at; return !!(a && (a.color || a.gender || a.hair || a.top)); }
+function markIdent(tr, now, tk) { if (tr.idT != null || !hasId(tr)) return; tr.idT = tOf(now, tr); if (tk) tk.counts.ident++; }
+function needsAttr(tr) {
+  if (!tr.best || !tr.idc || tr.attrBusy) return false;
+  if (tr.aq && tr.aq.length) return true;
+  if (tr.attrRuns >= 3 || (tr.group !== 'veh' && tr.group !== 'ped')) return false;
+  if (tr.group === 'veh' ? tr.idPx.w < 64 : tr.idPx.h < 110) return false; // too small in the frame to say anything reliable
+  return !tr.attrQ || tr.best.q >= tr.attrQ * 1.5;
+}
+// One car = 1 image. One person = whole body, head (hair) and torso (top color), queued so live mode can spread them over frames.
+function attrJobsFor(tr, room) {
+  if (!tr.aq || !tr.aq.length) { tr.aq = tr.group === 'veh' ? ['v'] : ['F', 'H', 'T']; tr.attrQ = tr.best.q; tr.attrRuns++; }
+  const jobs = [], c = tr.idc, B = tr.idBox, tall = B.h / Math.max(1, B.w) > 1.6;
+  const add = (part, x, y, w, h) => { const aid = ++aidSeq; attrMeta.set(aid, {tr, part, q: tr.best.q}); jobs.push({aid, data: letterbox224(c, x, y, Math.max(2, w), Math.max(2, h))}); };
+  while (tr.aq.length && jobs.length < room) {
+    const part = tr.aq.shift();
+    if (part === 'v' || part === 'F') add(part, 0, 0, c.width, c.height);
+    else if (part === 'H') add('H', B.x + B.w * 0.15, Math.max(0, B.y - B.h * 0.02), B.w * 0.7, B.h * (tall ? 0.22 : 0.35));
+    else { const tx = B.x + B.w * 0.22, ty = B.y + B.h * (tall ? 0.19 : 0.3), tw = B.w * 0.56, th = B.h * (tall ? 0.25 : 0.45); add('T', tx, ty, tw, th); tr.tpx = regionPx(c, tx, ty, tw, th, tr.scene); }
+  }
+  if (jobs.length) tr.attrBusy = true;
+  return jobs;
+}
+function applyAttr(res, now, tk) {
+  if (!res) return;
+  const D = res.dim, touched = new Set();
+  res.aids.forEach((aid, i) => {
+    const m = attrMeta.get(aid); attrMeta.delete(aid); if (!m) return;
+    const tr = m.tr, e = res.emb.subarray(i * D, (i + 1) * D), key = m.part === 'v' ? 'ae' : m.part === 'F' ? 'aeF' : m.part === 'H' ? 'aeH' : 'aeT', w = Math.max(0.05, m.q);
+    if (!tr[key]) tr[key] = new Float32Array(D);
+    const u = unit(e); if (u) for (let k = 0; k < D; k++) tr[key][k] += u[k] * w;
+    tr.attrBusy = false; touched.add(tr);
+  });
+  for (const tr of touched) { if (tr.group === 'veh') resolveVeh(tr); else resolvePed(tr); markIdent(tr, now, tk); }
+}
+// Jobs whose result never came back (error, model missing): free the track so it can try again.
+function dropAttr(ajobs) { for (const a of ajobs) { const m = attrMeta.get(a.aid); if (m) { attrMeta.delete(a.aid); m.tr.attrBusy = false; } } }
+function pickAttrJobs(list, maxImages) {
+  if (!AI.attr || !S.attrOn || !Attr.ready) return [];
+  const c = list.filter(needsAttr).sort((a, b) => ((b.aq && b.aq.length) ? 1 : 0) - ((a.aq && a.aq.length) ? 1 : 0) || (a.attrQ ? 1 : 0) - (b.attrQ ? 1 : 0) || b.best.q - a.best.q);
+  const out = [];
+  for (const tr of c) { if (out.length >= maxImages) break; out.push(...attrJobsFor(tr, maxImages - out.length)); }
+  return out;
+}
+
+/* ---------- live identity scheduling (runs in its own worker, never blocks tracking) ---------- */
+function liveAttrTick(now) {
+  if (Live.attrBusy || !AI.attr || !S.attrOn || !Attr.ready || !Live.tk || now - Live.attrT < 0.12) return;
+  const tk = Live.tk, ajobs = pickAttrJobs(tk.active.filter(x => x.confirmed && now - x.firstT > 0.3), 2);
+  if (!ajobs.length) return;
+  Live.attrBusy = true; Live.attrT = now;
+  attrReq(ajobs).then(res => { if (tk === Live.tk) applyAttr(res.attr, nowT(), tk); }).catch(e => console.warn('id', e)).finally(() => { dropAttr(ajobs); Live.attrBusy = false; });
+}
+
 /* ---------- host-vehicle script ---------- */
 function parseChecks() {
   return (S.hostChecks || '').split('\n').map(s => s.trim()).filter(Boolean).slice(0, 8).map(s => {
@@ -1177,13 +1492,22 @@ const ORDER = {sig: 0, sign: 1, ped: 2, bike: 2, veh: 3};
 const sortTracks = a => a.sort((p, q) => (p.isTarget - q.isTarget) || (ORDER[p.group] - ORDER[q.group]));
 function blankFS(L, src, sw, sh) {
   return {L, src, sw, sh, tracks: [], scene: [], counts: {veh: 0, moving: 0, plates: 0, ped: 0, sig: 0, nature: 0, ident: 0, reads: 0}, vis: {veh: 0, moving: 0, plate: 0}, reads: [], last: null, tgt: null, tgtInfo: null, host: null, hostStatus: null,
-    t: 0, tt: 0, clock: new Date(), clockText: '', camLine: '', envLine: '', sunLine: '', status: null, frame: 0, blink: true, mask: false, hideText: false, anim: performance.now() / 1000, video: false, idleMsg: '', wall: () => new Date()};
+    t: 0, tt: 0, clock: new Date(), clockText: '', camLine: '', envLine: '', sunLine: '', idLine: '', status: null, frame: 0, blink: true, mask: false, hideText: false, anim: performance.now() / 1000, video: false, idleMsg: '', wall: () => new Date()};
 }
 function disp(tr, box, alpha, isTarget, tt, ob) {
-  return {tr, group: tr.group, num: tr.num, clsName: tr.clsName || 'OBJ', box, alpha, score: tr.score, st: ob ? ob.st : tr.st, range: ob ? ob.rng : tr.m.range, close: ob ? ob.cl : (tr.m.n >= 3 ? tr.m.close : null), color: tr.color, light: tr.light, isTarget,
+  return {tr, group: tr.group, num: tr.num, clsName: tr.clsName || 'OBJ', box, alpha, score: tr.score, st: ob ? ob.st : tr.st, range: ob ? ob.rng : tr.m.range, close: ob ? ob.cl : (tr.m.n >= 3 ? tr.m.close : null), light: tr.light, isTarget,
     plate: tr.plate && tr.plate.text && tr.plate.t != null && tr.plate.t <= tt + 1e-6 ? tr.plate : null, plateRel: tr.plateRel};
 }
 function extrap(tr, now) { const o = tr.last, dt = clamp(now - o.t, 0, 0.35), k = Math.exp(clamp(tr.vs, -1.5, 1.5) * dt), w = o.w * k, h = o.h * k; return {x: o.x + o.w / 2 + tr.vx * dt - w / 2, y: o.y + o.h / 2 + tr.vy * dt - h / 2, w, h}; }
+class OE {
+  constructor(mc, beta) { this.mc = mc; this.b = beta; this.x = null; this.dx = 0; this.t = 0; }
+  f(x, t) { if (this.x == null) { this.x = x; this.t = t; return x; } const dt = Math.max(1e-3, t - this.t); this.t = t; const ad = 1 / (1 + 1 / (2 * Math.PI * dt)); this.dx += ad * ((x - this.x) / dt - this.dx); const c = this.mc + this.b * Math.abs(this.dx), a = 1 / (1 + 1 / (2 * Math.PI * c * dt)); this.x += a * (x - this.x); return this.x; }
+}
+function smoothBox(tr, b, now) {
+  if (!tr.oe) tr.oe = [new OE(1.4, 3), new OE(1.4, 3), new OE(1, 1.5), new OE(1, 1.5)];
+  const cx = tr.oe[0].f(b.x + b.w / 2, now), cy = tr.oe[1].f(b.y + b.h / 2, now), w = tr.oe[2].f(b.w, now), h = tr.oe[3].f(b.h, now);
+  return {x: cx - w / 2, y: cy - h / 2, w, h};
+}
 function finishFS(FS, live) {
   const d = FS.clock; FS.clockText = `${d.getFullYear()}-${p2(d.getMonth() + 1)}-${p2(d.getDate())}  ${p2(d.getHours())}:${p2(d.getMinutes())}:${p2(d.getSeconds())}.${p2(Math.floor(d.getMilliseconds() / 10))}  ${tzAbbr(d)}`;
   const short = Math.min(FS.sw || 0, FS.sh || 0), res = !FS.src ? '--' : short >= 2100 ? '4K' : short >= 1400 ? '1440P' : short >= 1000 ? '1080P' : short >= 700 ? '720P' : `${short}P`;
@@ -1192,19 +1516,30 @@ function finishFS(FS, live) {
   FS.camLine = `${(S.camLabel || 'IPHONE').toUpperCase()} // ${res}${FS.src ? (live ? Live.fps : '30') : ''} // ${tail}`;
   FS.envLine = live && S.autoWx && Wx.line ? Wx.line : (S.envText || '').toUpperCase();
   FS.sunLine = sunLine(d);
+  FS.idLine = !S.attrOn ? 'OFF' : AI.attr ? `ON-DEVICE // MAKE+MODEL+COLOR // ${FS.counts.ident ? pad(FS.counts.ident) + ' IDS' : 'READY'}` : AI.attrErr ? 'ID MODEL FAILED' : 'ID MODEL LOADING';
   let mv = 0, vv = 0, vp = 0;
   for (const x of FS.tracks) if (x.group === 'veh') { vv++; if (x.st && x.st.moving) mv++; if (x.plate) vp++; }
   FS.counts.moving = mv; FS.vis = {veh: vv, moving: mv, plate: vp};
-  FS.counts.ident = FS.counts.plates + (FS.host ? FS.host.done : 0);
+  if (FS.host) FS.counts.ident += FS.host.done;
   if (S.mode === 'host') FS.status = FS.host && FS.host.locked ? ['HOST // LOCKED', A] : ['HOST // ID PENDING', WARN];
   else if (S.mode === 'target') FS.status = FS.tgt ? ['WATCHLIST // 1 ACTIVE TARGET', A] : ['WATCHLIST // NO ACTIVE TARGET', WARN];
-  else { const l = FS.last, fresh = l && l.plate && l.plate.t != null && FS.tt - l.plate.t < 1.6 && FS.tt >= l.plate.t; FS.status = fresh ? ['PLATE READ // CONFIRMED', A] : ['LPR // SCANNING', FS.blink ? WARN : 'rgba(255,176,32,0.45)']; }
+  else {
+    const l = FS.last, fresh = l && l.plate && l.plate.t != null && FS.tt - l.plate.t < 1.6 && FS.tt >= l.plate.t, idf = FS.tracks.find(x => x.tr.idT != null && FS.tt - x.tr.idT >= 0 && FS.tt - x.tr.idT < 1.4 && x.group === 'veh' && vehName(x.tr, FS));
+    FS.status = fresh ? ['PLATE READ // CONFIRMED', A] : idf ? [`ID // ${clip(vehName(idf.tr, FS), 22)}`, IDC] : ['LPR // SCANNING', FS.blink ? WARN : 'rgba(255,176,32,0.45)'];
+  }
   return FS;
 }
-function pickLast(list, tt) { for (const tr of list.slice(0, 6)) if (tr.plate && tr.plate.t != null && tr.plate.t <= tt) return tr; return list[0] || null; }
+// The card shows a fresh plate read first, then a named car, then the newest read with a sharp photo.
+function pickLast(list, FS) {
+  const tt = FS.tt;
+  for (const tr of list.slice(0, 6)) if (tr.plate && tr.plate.t != null && tr.plate.t <= tt) return tr;
+  for (const tr of list.slice(0, 4)) if (vehName(tr, FS)) return tr;
+  for (const tr of list.slice(0, 3)) if (tr.best && tr.best.q >= 0.12) return tr;
+  return list[0] || null;
+}
 
 /* ---------- LIVE ---------- */
-const Live = {on: false, stream: null, tk: null, ego: new Ego(), scene: new Scene(), busy: false, t0: 0, lastT: null, jobs: [], rec: null, recT0: 0, hostT0: 0, lock: null, auto: null, tgtStart: null, tgtLast: null, fps: '30', det: [], ms: 0, starting: false};
+const Live = {on: false, stream: null, tk: null, ego: new Ego(), scene: new Scene(), busy: false, t0: 0, lastT: null, jobs: [], rec: null, recT0: 0, hostT0: 0, lock: null, auto: null, tgtStart: null, tgtLast: null, fps: '30', det: [], ms: 0, starting: false, drawn: 0, attrT: -1e9, attrBusy: false};
 const nowT = () => performance.now() / 1000 - Live.t0;
 function liveTarget(now) {
   const tk = Live.tk; let t = null;
@@ -1225,10 +1560,10 @@ function liveFS(now) {
   FS.mask = S.maskLive || (rec && S.maskPlates); FS.hideText = FS.mask; FS.tt = now; FS.t = rec ? now - Live.recT0 : now; FS.frame = Math.round(FS.t * 30); FS.clock = new Date(); FS.blink = (now % 1) < 0.6;
   FS.wall = tt => new Date(Date.now() - (now - tt) * 1000);
   const tg = S.mode === 'target' ? liveTarget(now) : null;
-  for (const tr of tk.active) { if (!tr.confirmed || !layerOn(tr.group)) continue; const age = now - tr.last.t; if (age > 0.75) continue; FS.tracks.push(disp(tr, extrap(tr, now), age > 0.4 ? clamp(1 - (age - 0.4) / 0.35, 0, 1) : 1, tr === tg, now, null)); }
+  for (const tr of tk.active) { if (!tr.confirmed || !layerOn(tr.group)) continue; const age = now - tr.last.t; if (age > 0.75) continue; FS.tracks.push(disp(tr, smoothBox(tr, extrap(tr, now), now), age > 0.4 ? clamp(1 - (age - 0.4) / 0.35, 0, 1) : 1, tr === tg, now, null)); }
   sortTracks(FS.tracks);
-  const c = FS.counts; c.veh = tk.counts.veh; c.ped = tk.counts.ped; c.sig = tk.counts.sig; c.plates = tk.counts.plates; c.reads = tk.counts.reads; c.nature = Live.scene.count;
-  FS.reads = tk.reads.slice(0, 4); FS.last = pickLast(tk.reads, now);
+  const c = FS.counts; c.veh = tk.counts.veh; c.ped = tk.counts.ped; c.sig = tk.counts.sig; c.plates = tk.counts.plates; c.reads = tk.counts.reads; c.nature = Live.scene.count; c.ident = tk.counts.ident;
+  FS.reads = tk.reads.slice(0, 4); FS.last = pickLast(tk.reads, FS);
   if (S.mode === 'target') {
     if (tg) { if (!Live.tgtStart) Live.tgtStart = now; Live.tgtLast = tg; }
     const tr = tg || Live.tgtLast; FS.tgt = tg ? FS.tracks.find(x => x.tr === tg) || null : null;
@@ -1268,7 +1603,7 @@ async function startCamera() {
     const vt = stream.getVideoTracks()[0], st = vt && vt.getSettings ? vt.getSettings() : {};
     Live.fps = String(Math.round(st.frameRate || 30));
     Live.on = true; Live.t0 = performance.now() / 1000; Live.lastT = null; Live.jobs = []; Live.hostT0 = 0; Live.lock = null; Live.auto = null; Live.tgtStart = null; Live.tgtLast = null;
-    Live.tk = new Tracker({live: true, history: false}); Live.ego.reset(); Live.scene = new Scene();
+    Live.tk = new Tracker({live: true, history: false, keep: tr => tr === Live.tgtLast}); Live.ego.reset(); Live.scene = new Scene(); Live.attrT = -1e9; Live.attrBusy = false;
     startGeo(); wake(true); ensureAI();
     $('#camBtn').textContent = 'Stop'; uiAI();
     requestAnimationFrame(liveLoop);
@@ -1288,7 +1623,8 @@ function liveLoop() {
   const now = nowT();
   if (cam.readyState >= 2 && cam.videoWidth) {
     if (AI.ready && !Live.busy) liveDetect(now);
-    if (now - (Live.drawn || 0) < 0.03) { requestAnimationFrame(liveLoop); return; }
+    liveAttrTick(now);
+    if (now - Live.drawn < 0.03) { requestAnimationFrame(liveLoop); return; }
     Live.drawn = now;
     draw(liveFS(now));
     if (Live.rec) { const s = now - Live.recT0; $('#liveStat').textContent = `REC ${fmtMS(s)}`; }
@@ -1301,7 +1637,8 @@ async function liveDetect(t) {
     const sw = cam.videoWidth, sh = cam.videoHeight, C = capture(cam, sw, sh, (DETAIL[S.detail] || DETAIL.balanced).live, true);
     C.gpsV = gpsSpeed();
     const tk = Live.tk, masks = tk.active.filter(x => x.group === 'veh' || x.group === 'ped').map(x => tk.predict(x, t, null, null));
-    const ego = Live.ego.step(C.gray, C.gw, C.gh, masks, Live.lastT == null ? 0 : t - Live.lastT);
+    C.dt = Live.lastT == null ? 0 : t - Live.lastT;
+    const ego = Live.ego.step(C.gray, C.gw, C.gh, masks, C.dt); C.ego = ego;
     const jobs = Live.jobs; Live.jobs = [];
     const res = await detectReq(C.img, C.lb, jobs);
     if (!Live.on || tk !== Live.tk) return;
@@ -1309,7 +1646,7 @@ async function liveDetect(t) {
     if (S.showScene) Live.scene.step(C.small, C.gw, C.gh, new Date());
     Live.jobs = plateJobs(tk, C, t, 1, true); Live.lastT = t;
     const dt = performance.now() - t0; Live.det.push(performance.now()); while (Live.det.length > 12) Live.det.shift(); Live.ms = Live.ms ? Live.ms * 0.8 + dt * 0.2 : dt;
-    if (!Live.rec && Live.det.length > 2) { const span = (Live.det[Live.det.length - 1] - Live.det[0]) / 1000; $('#liveStat').textContent = `AI ${((Live.det.length - 1) / span).toFixed(1)} fps · ${Math.round(Live.ms)} ms${AI.plates ? '' : ' · plates loading'}`; }
+    if (!Live.rec && Live.det.length > 2) { const span = (Live.det[Live.det.length - 1] - Live.det[0]) / 1000; $('#liveStat').textContent = `AI ${((Live.det.length - 1) / span).toFixed(1)} fps · ${Math.round(Live.ms)} ms${AI.plates ? '' : ' · plates loading'}${S.attrOn && !AI.attr ? ' · ID loading' : ''}`; }
   } catch (e) { console.warn(e); }
   finally { Live.busy = false; }
 }
@@ -1335,7 +1672,7 @@ function startRec() {
 function stopRec() { if (!Live.rec) return; try { Live.rec.stop(); } catch (e) {} Live.rec = null; $('#recBtn').classList.remove('on'); $('#recBtn').setAttribute('aria-label', 'Record'); uiAI(); }
 
 /* ---------- VIDEO ---------- */
-const Vid = {url: null, dur: 0, sw: 0, sh: 0, A: null, busy: false, cancel: false, playing: false, exporting: false, cancelExp: false, clipStart: new Date(), ac: null, an: null, ad: null, loaded: false};
+const Vid = {url: null, dur: 0, sw: 0, sh: 0, A: null, busy: false, cancel: false, playing: false, exporting: false, cancelExp: false, clipStart: new Date(), ac: null, an: null, ad: null, loaded: false, stats: null};
 function seekTo(t) {
   return new Promise(res => {
     let done = false; const fin = () => { if (done) return; done = true; vid.removeEventListener('seeked', on); clearTimeout(to); res(); };
@@ -1353,8 +1690,8 @@ function interp(tr, t) {
   while (hi - lo > 1) { const m = (lo + hi) >> 1; if (o[m].t <= t) lo = m; else hi = m; }
   const a = o[lo], b = o[hi], gap = b.t - a.t;
   if (gap > 0.75) { const d1 = t - a.t, d2 = b.t - t; if (d1 <= 0.25) return {box: a, ob: a, alpha: 1 - d1 / 0.25}; if (d2 <= 0.08) return {box: b, ob: b, alpha: 1 - d2 / 0.08}; return null; }
-  const k = (t - a.t) / gap;
-  return {box: {x: lerp(a.x, b.x, k), y: lerp(a.y, b.y, k), w: lerp(a.w, b.w, k), h: lerp(a.h, b.h, k)}, ob: a, alpha: 1};
+  const k = (t - a.t) / gap, e = k * k * (3 - 2 * k);
+  return {box: {x: lerp(a.x, b.x, e), y: lerp(a.y, b.y, e), w: lerp(a.w, b.w, e), h: lerp(a.h, b.h, e)}, ob: a, alpha: 1};
 }
 function videoFS(t) {
   const A0 = Vid.A, FS = blankFS(layoutFor(Vid.sw, Vid.sh), vid, Vid.sw, Vid.sh);
@@ -1366,8 +1703,8 @@ function videoFS(t) {
     for (const tr of A0.tracks) { if (t < tr.firstT - 0.08 || t > tr.lastT + 0.25 || !layerOn(tr.group)) continue; const ib = interp(tr, t); if (ib) FS.tracks.push(disp(tr, ib.box, ib.alpha, tg.has(tr), t, ib.ob)); }
     sortTracks(FS.tracks);
     const n = ub(A0.readT, t), reads = A0.reads.slice(Math.max(0, n - 12), n).reverse();
-    FS.reads = reads.slice(0, 4); FS.last = pickLast(reads, t);
-    const c = FS.counts; c.veh = ub(A0.conf.veh, t); c.ped = ub(A0.conf.ped, t); c.sig = ub(A0.conf.sig, t); c.plates = ub(A0.plateT, t); c.reads = n;
+    FS.reads = reads.slice(0, 4); FS.last = pickLast(reads, FS);
+    const c = FS.counts; c.veh = ub(A0.conf.veh, t); c.ped = ub(A0.conf.ped, t); c.sig = ub(A0.conf.sig, t); c.plates = ub(A0.plateT, t); c.reads = n; c.ident = ub(A0.idT, t);
     let sc = null; for (const s of A0.scene) { if (s.t <= t) sc = s; else break; }
     c.nature = sc ? sc.count : 0; FS.scene = S.showScene && sc ? sc.tags : [];
     if (S.mode === 'target') {
@@ -1386,7 +1723,7 @@ function chain(tr, all) {
     for (const o of all) {
       if (o.group !== 'veh' || out.includes(o)) continue; const s0 = o.obs[0], gap = s0.t - end.t; if (gap < 0 || gap > 1.5) continue;
       const pr = {x: end.x + cur.vx * gap, y: end.y + cur.vy * gap, w: end.w, h: end.h}, dist = Math.hypot(s0.x + s0.w / 2 - pr.x - pr.w / 2, s0.y + s0.h / 2 - pr.y - pr.h / 2);
-      const sc = IoU(pr, s0) + Math.max(0, 0.25 - dist) + (o.color && o.color === tr.color ? 0.15 : 0); if (sc > 0.2 && sc > bs) { bs = sc; best = o; }
+      const sc = IoU(pr, s0) + Math.max(0, 0.25 - dist) + (vehColor(o) && vehColor(o) === vehColor(tr) ? 0.15 : 0); if (sc > 0.2 && sc > bs) { bs = sc; best = o; }
     }
     if (!best) break; out.push(best); cur = best;
   }
@@ -1397,11 +1734,37 @@ function autoTarget(all) {
   for (const tr of all) { if (tr.group !== 'veh' || tr.lastT - tr.firstT < 1) continue; let s = 0; for (const o of tr.obs) { const edge = o.x < 0.01 || o.x + o.w > 0.99 || o.y + o.h > 0.99 || o.w > 0.8; s += o.w * o.h * Math.max(0, 1 - Math.hypot(o.x + o.w / 2 - 0.5, o.y + o.h / 2 - 0.55) * 1.6) * o.s * (edge ? 0.25 : 1); } if (s > bs) { bs = s; best = tr; } }
   return best ? chain(best, all) : [];
 }
+function smoothObs(tr) {
+  const o = tr.obs; if (o.length < 5) return;
+  const K = [1, 2, 3, 2, 1], out = o.map((ob, i) => { let sx = 0, sy = 0, sw = 0, sh = 0, ws = 0; for (let k = -2; k <= 2; k++) { const j = i + k; if (j < 0 || j >= o.length || Math.abs(o[j].t - ob.t) > 0.4) continue; const w = K[k + 2], q = o[j]; sx += (q.x + q.w / 2) * w; sy += (q.y + q.h / 2) * w; sw += q.w * w; sh += q.h * w; ws += w; } const W = sw / ws, H = sh / ws; return {x: sx / ws - W / 2, y: sy / ws - H / 2, w: W, h: H}; });
+  o.forEach((ob, i) => { ob.x = out[i].x; ob.y = out[i].y; ob.w = out[i].w; ob.h = out[i].h; });
+}
 function finalize(tk, scene) {
   const tracks = tk.all.filter(t => t.confirmed && t.obs.length);
-  for (const t of tracks) { t.firstT = t.obs[0].t; t.lastT = t.obs[t.obs.length - 1].t; }
+  for (const t of tracks) { t.firstT = t.obs[0].t; t.lastT = t.obs[t.obs.length - 1].t; smoothObs(t); }
   const reads = tracks.filter(t => t.readT != null).sort((a, b) => a.readT - b.readT), T = g => tracks.filter(t => t.group === g).map(t => t.confT).sort((a, b) => a - b);
-  return {tracks, reads, scene, target: autoTarget(tracks), conf: {veh: T('veh'), ped: T('ped'), sig: T('sig')}, plateT: tracks.filter(t => t.plate && t.plate.t != null).map(t => t.plate.t).sort((a, b) => a - b), readT: reads.map(r => r.readT)};
+  return {tracks, reads, scene, target: autoTarget(tracks), conf: {veh: T('veh'), ped: T('ped'), sig: T('sig')}, plateT: tracks.filter(t => t.plate && t.plate.t != null).map(t => t.plate.t).sort((a, b) => a - b), readT: reads.map(r => r.readT), idT: []};
+}
+function refreshIdT(A0) { A0.idT = A0.tracks.filter(t => t.idT != null).map(t => t.idT).sort((a, b) => a - b); }
+async function identifyPass(A0) {
+  const idTime = tr => Math.min(tr.lastT, (tr.readT != null ? tr.readT : tr.firstT) + 0.5);
+  if (S.attrOn) {
+    if (!AI.attr) { startAttrWorker(); for (let i = 0; i < 1200 && !AI.attr && !AI.attrErr && !Vid.cancel; i++) { busy(`Loading ID model ${Math.round(aiMB())} / ${totalMB()} MB`, aiMB() / totalMB()); await sleep(250); } }
+    await loadAttrLabels();
+    if (AI.attr && Attr.ready) {
+      const list = A0.tracks.filter(needsAttr), t0 = performance.now(); let done = 0;
+      busy(`Identifying 0 / ${list.length}`, 0);
+      while (!Vid.cancel) {
+        const jobs = pickAttrJobs(list, 6); if (!jobs.length) break;
+        try { const res = await attrReq(jobs); applyAttr(res.attr, idTime); } finally { dropAttr(jobs); }
+        done = list.filter(tr => tr.attrQ && !(tr.aq && tr.aq.length)).length;
+        const left = (performance.now() - t0) / 1000 / Math.max(1, done) * (list.length - done);
+        busy(`Identifying ${done} / ${list.length} · ${fmtMS(left)} left`, done / Math.max(1, list.length));
+      }
+      Vid.attrMs = performance.now() - t0;
+    }
+  }
+  refreshIdT(A0);
 }
 async function loadVideo(f) {
   stopPlay(); if (Vid.url) URL.revokeObjectURL(Vid.url);
@@ -1430,7 +1793,8 @@ async function analyze() {
       await seekTo(t);
       const C = capture(vid, Vid.sw, Vid.sh, det.video, false);
       const masks = tk.active.filter(x => x.group === 'veh' || x.group === 'ped').map(x => tk.predict(x, t, null, null));
-      const e = ego.step(C.gray, C.gw, C.gh, masks, lastT == null ? 0 : t - lastT);
+      C.dt = lastT == null ? 0 : t - lastT;
+      const e = ego.step(C.gray, C.gw, C.gh, masks, C.dt); C.ego = e;
       const res = await detectReq(C.img, C.lb, jobs);
       tk.update(t, res.dets, e, C); applyPlates(tk, res.plates, t); postFrame(tk, C, t, false);
       scene.step(C.small, C.gw, C.gh, new Date(Vid.clipStart.getTime() + t * 1000)); sceneTL.push({t, tags: scene.tags(), count: scene.count});
@@ -1442,9 +1806,10 @@ async function analyze() {
     if (jobs.length && !Vid.cancel) { const r = await detectReq(null, null, jobs); applyPlates(tk, r.plates, lastT || 0); }
     if (Vid.cancel) { toast('Scan canceled'); }
     else {
-      Vid.A = finalize(tk, sceneTL); Vid.stats = tk.stats;
-      const A0 = Vid.A, nv = A0.tracks.filter(t => t.group === 'veh').length, np = A0.tracks.filter(t => t.group === 'ped').length, npl = A0.plateT.length;
-      $('#vidStat').textContent = `${nv} vehicles · ${np} people · ${npl} plates read.${S.mode === 'target' ? ' Tap a car to change the target.' : ''} Play it back, then Export.`;
+      Vid.A = finalize(tk, sceneTL); Vid.stats = Object.assign({tracks: Vid.A.tracks.length}, tk.stats);
+      await identifyPass(Vid.A);
+      const A0 = Vid.A, nv = A0.tracks.filter(t => t.group === 'veh').length, np = A0.tracks.filter(t => t.group === 'ped').length, npl = A0.plateT.length, nid = A0.tracks.filter(t => t.group === 'veh' && vehName(t)).length;
+      $('#vidStat').textContent = `${nv} vehicles${nid ? ` (${nid} by make)` : ''} · ${np} people · ${npl} plates read.${S.mode === 'target' ? ' Tap a car to change the target.' : ''} Play it back, then Export.`;
     }
   } catch (e) { console.error(e); toast('Scan failed: ' + (e.message || e), 5000); }
   Vid.busy = false; busy(null); wake(false); await seekTo(0); renderVideoNow(); setVidUI();
@@ -1455,7 +1820,7 @@ function scanFS(tk, t, scene) {
   for (const tr of tk.active) if (tr.confirmed && tr.last.t === t && layerOn(tr.group)) FS.tracks.push(disp(tr, tr.last, 1, false, t, null));
   sortTracks(FS.tracks);
   const c = FS.counts; c.veh = tk.counts.veh; c.ped = tk.counts.ped; c.sig = tk.counts.sig; c.plates = tk.counts.plates; c.reads = tk.counts.reads; c.nature = scene.count;
-  FS.reads = tk.reads.slice(0, 4); FS.last = pickLast(tk.reads, t); FS.scene = S.showScene ? scene.tags() : [];
+  FS.reads = tk.reads.slice(0, 4); FS.last = pickLast(tk.reads, FS); FS.scene = S.showScene ? scene.tags() : [];
   if (S.mode === 'host') FS.host = hostState(t, Vid.dur); if (S.mode === 'target') FS.tgtInfo = {acquired: false};
   return finishFS(FS, false);
 }
@@ -1531,8 +1896,8 @@ function busy(txt, frac) { const b = $('#busy'); if (txt == null) { b.hidden = t
 function uiAI() {
   const recB = $('#recBtn'); recB.disabled = !Live.on;
   if (AI.err && !AI.ready) { $('#liveStat').textContent = 'AI failed to load. Reload the page.'; busy(null); toast('AI failed to load: ' + AI.err, 5000); return; }
-  if (!AI.ready) { const mb = aiMB(); const s = `Loading AI ${mb.toFixed(1)} / ${TOTAL_MB} MB`; if (!Live.rec) $('#liveStat').textContent = s; if (Vid.busy) busy(s, mb / TOTAL_MB); return; }
-  if (!Live.on && !Live.rec) $('#liveStat').textContent = AI.plates ? 'AI ready · plates ready' : 'AI ready · plates loading';
+  if (!AI.ready) { const mb = aiMB(); const s = `Loading AI ${mb.toFixed(1)} / ${totalMB()} MB`; if (!Live.rec) $('#liveStat').textContent = s; if (Vid.busy) busy(s, mb / totalMB()); return; }
+  if (!Live.on && !Live.rec) $('#liveStat').textContent = !AI.plates ? 'AI ready · plates loading' : S.attrOn && !AI.attr ? `AI ready · ID loading ${Math.round(aiMB())} / ${totalMB()} MB` : 'AI ready';
 }
 function setVidUI() {
   const L = Vid.loaded, b = Vid.busy, e = Vid.exporting;
@@ -1548,7 +1913,7 @@ function setTab(t) {
   if (t === 'video') { if (Live.on) stopCamera(); renderVideoNow(); } else { stopPlay(); draw(idleFS()); }
   fitCanvas();
 }
-const NOTES = {scan: 'Reads every car it can see. The card shows the latest plate read.', target: 'Locks onto one car as the "target". Live: tap a car to lock it. Video: tap a car in the preview.', host: 'Identifies the car you are filming from, one feature at a time, then reveals its profile.'};
+const NOTES = {scan: 'Reads every car it can see. The card shows the latest identified car and plate.', target: 'Locks onto one car as the "target". Live: tap a car to lock it. Video: tap a car in the preview.', host: 'Identifies the car you are filming from, one feature at a time, then reveals its profile.'};
 function updateModeUI() {
   document.querySelectorAll('#modeSeg button').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.mode === S.mode)));
   document.querySelectorAll('[data-show]').forEach(el => { el.hidden = el.dataset.show !== S.mode; });
@@ -1565,6 +1930,7 @@ function bindSettings() {
       if (k === 'autoWx') { if (S.autoWx && Live.on) startGeo(); if (!S.autoWx) stopGeo(); }
       if (k === 'hostChecks' && Live.on) Live.hostT0 = nowT();
       if (k === 'lens' && Live.on) { stopCamera(); startCamera(); }
+      if (k === 'attrOn' && S.attrOn && AI.plates) startAttrWorker();
       refresh();
     });
   });
@@ -1608,7 +1974,7 @@ requestAnimationFrame(() => { fitCanvas(); draw(idleFS()); });
 Promise.all([document.fonts.load(`700 20px JBM`), document.fonts.load(`400 20px JBM`)]).then(() => { fontCache.clear(); refresh(); }).catch(() => {});
 ensureAI().then(() => { uiAI(); refresh(); }).catch(() => uiAI());
 setInterval(() => { if (!Live.on && !Vid.playing && !Vid.busy && !Vid.exporting && tab === 'live') draw(idleFS()); }, 1000);
-window.__lpr = {S, AI, Live, Vid, draw, videoFS, liveFS, idleFS, get stats() { return Vid.stats; }};
+window.__lpr = {S, AI, Live, Vid, Attr, draw, videoFS, liveFS, idleFS, dbg: {probs, unit, resolveVeh, resolvePed}};
 })();
 </script>
 </body>
