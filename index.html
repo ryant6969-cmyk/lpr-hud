@@ -482,6 +482,8 @@ function buildFx() {
 }
 function fitCanvas() { const st = $('#stage'); const W = st.clientWidth - 16, H = st.clientHeight - 8; if (W <= 0 || H <= 0) return; const s = Math.min(W / OW, H / OH); hud.style.width = Math.floor(OW * s) + 'px'; hud.style.height = Math.floor(OH * s) + 'px'; }
 addEventListener('resize', () => { fitCanvas(); });
+// the zoom row appearing makes the stage shorter without any window resize (home-screen app): refit then too
+if (window.ResizeObserver) new ResizeObserver(() => fitCanvas()).observe($('#stage'));
 const pix = document.createElement('canvas'); pix.width = 9; pix.height = 3; const pixX = pix.getContext('2d');
 
 function T(s, x, y, sz, col, w = 400, al = 'left') { ctx.font = F(sz, w); ctx.fillStyle = col; ctx.textAlign = al; ctx.fillText(s, x, y); }
@@ -792,7 +794,9 @@ function scanCard(FS, R, wide) {
   let ny = G.fy - 2 * U;
   T(clip(name, Math.floor((G.fr - G.fx) / (8.6 * U))), G.fx, ny, 14, tr ? INK : DIM, 700);
   const far = tr && !FS.video && tr.idVBox && !tr.at && (tr.idPx.w < 64 || tr.idVBox.w < 0.035);
-  const sub = !tr ? '' : named ? [vehColor(tr, FS), vehBody(tr, FS)].filter(Boolean).join(' · ') : idOn(tr, FS) && tr.at ? `MODEL // ${UNRES}` : S.attrOn ? (far ? 'TOO FAR TO IDENTIFY' : 'IDENTIFYING') : '';
+  // not sure enough to name it: show the model's best guess and how sure it is, instead of nothing
+  const at = tr && idOn(tr, FS) ? tr.at : null, guess = at && !at.model && at.guess && at.guessP >= 0.15 && (!at.make || at.make === at.guessMake) ? `POSSIBLE ${at.guess} // ${Math.round(at.guessP * 100)}%` : '';
+  const sub = !tr ? '' : named ? [vehColor(tr, FS), vehBody(tr, FS)].filter(Boolean).join(' · ') : at ? (guess || `MODEL // ${UNRES}`) : S.attrOn ? (far ? 'TOO FAR TO IDENTIFY' : 'IDENTIFYING') : '';
   ny += 15 * U; T(clip(sub || ' ', Math.floor((G.fr - G.fx) / (5.8 * U))), G.fx, ny, 9.5, named ? IDC : DIM, named ? 700 : 400);
   const pl = tr ? plateAt(tr, FS) : null;
   const py = ny + 26 * U, pw = Math.min(180 * U, G.fr - G.fx), ph = 26 * U;
@@ -1127,6 +1131,12 @@ function localFlow(ego, b) {
   }
   return fx.length < 4 ? null : {fx: median(fx), fy: median(fy), n: fx.length};
 }
+// Two average colors that cannot be the same car: much brighter/darker (a black car vs. a silver one) or a different tint.
+function sigFar(a, b) {
+  if (!a || !b) return false;
+  const la = 0.3 * a[0] + 0.59 * a[1] + 0.11 * a[2], lb = 0.3 * b[0] + 0.59 * b[1] + 0.11 * b[2], r = (Math.max(la, lb) + 8) / (Math.min(la, lb) + 8);
+  return r > 1.8 || Math.hypot((a[0] - la) - (b[0] - lb), (a[2] - la) - (b[2] - lb)) > 45;
+}
 // Where a box goes when the camera moves (similarity: zoom, roll and shift, in frame-normalized units).
 function moveBox(B, ego) {
   const cx = B.x + B.w / 2, cy = B.y + B.h / 2, qx = cx - 0.5, qy = cy - 0.5, b = ego.b || 0, as = ego.asp || 1, k = 1 + ego.a;
@@ -1176,21 +1186,25 @@ class Tracker {
       for (let j = 0; j < dets.length; j++) {
         const d = dets[j]; if (GROUP[d.c] !== tr.group) continue;
         const {iou, dist, sr} = near(p, d);
-        if (sr < 0.35 || sr > 2.8 || (iou < 0.08 && dist > 0.65) || sigD(tr.sig, d.sig) > 120) continue;
+        if (sr < 0.35 || sr > 2.8 || (iou < 0.08 && dist > 0.65) || (iou < 0.5 && sigFar(tr.sig, d.sig))) continue;
         pairs.push([iou + Math.max(0, 0.7 - dist) * 0.6, i, j]);
       }
     }
     pairs.sort((a, b) => b[0] - a[0]);
     const uT = new Set(), uD = new Set();
-    for (const [, i, j] of pairs) { if (uT.has(i) || uD.has(j)) continue; uT.add(i); uD.add(j); this.observe(this.active[i], t, dets[j], ego, prevT, C, false); }
+    for (const [, i, j] of pairs) {
+      if (uT.has(i) || uD.has(j)) continue; const tr = this.active[i];
+      if (tr.splitAt === t) continue; if (this.switched(tr, dets[j])) { tr.splitAt = t; continue; }
+      uT.add(i); uD.add(j); this.observe(tr, t, dets[j], ego, prevT, C, false);
+    }
     // second chance with looser limits: the box changed shape (half behind a car, a pole, a door) or jumped
     const pairs2 = [];
     for (let i = 0; i < this.active.length; i++) {
-      if (uT.has(i)) continue; const tr = this.active[i], p = P[i];
+      if (uT.has(i) || this.active[i].splitAt === t) continue; const tr = this.active[i], p = P[i];
       for (let j = 0; j < dets.length; j++) {
         if (uD.has(j)) continue; const d = dets[j]; if (GROUP[d.c] !== tr.group) continue;
         const {iou, dist, sr} = near(p, d);
-        if (sr < 0.25 || sr > 4 || (iou < 0.1 && dist > 0.8) || sigD(tr.sig, d.sig) > 90) continue;
+        if (sr < 0.25 || sr > 4 || (iou < 0.1 && dist > 0.8) || sigFar(tr.sig, d.sig)) continue;
         pairs2.push([iou + Math.max(0, 0.8 - dist) * 0.4, i, j]);
       }
     }
@@ -1202,6 +1216,7 @@ class Tracker {
     this.active = this.active.filter((tr, i) => {
       if (uT.has(i)) { tr.pbox = null; return true; }
       tr.pbox = P[i]; tr.pboxT = t;
+      if (tr.splitAt === t) { this.lost.push(tr); return false; } // slid onto another car: park it with its own identity
       if (t - tr.last.t <= maxAge) return true;
       if (tr.confirmed && tr.group !== 'sig' && tr.group !== 'sign') this.lost.push(tr); else this.drop(tr);
       return false;
@@ -1215,16 +1230,23 @@ class Tracker {
     if (this.vs.length >= 2) { const m = median(this.vs); this.V = this.V == null ? m : this.V * 0.7 + m * 0.3; }
     this.prevT = t;
   }
+  // The box now looks nothing like the car this track was identified as, three frames running: it slid onto another car.
+  // Let it go (the old car may come back) and start a fresh track, so a name never sticks to the wrong car.
+  switched(tr, d) {
+    if (tr.group !== 'veh' || !tr.idSig || !d.sig || !sigFar(tr.idSig, d.sig)) { tr.sigOff = 0; return false; }
+    tr.sigOff = (tr.sigOff || 0) + 1; if (tr.sigOff < 3) return false;
+    tr.sigOff = 0; this.stats.split = (this.stats.split || 0) + 1; return true;
+  }
   // A new box where a lost track was predicted to be, about the same size and color: the same object coming back.
   revive(t, d, g, ego, prevT, C, near) {
     if (d.s < 0.25 || !this.lost.length) return false;
     const sg = d.sig || boxSig(C, d); let best = null, bs = -1e9;
     for (const tr of this.lost) {
-      if (tr.group !== g) continue;
+      if (tr.group !== g || tr.splitAt === t) continue;
       const p = tr.pbox || tr.last, gap = t - tr.last.t, {iou, dist, sr} = near(p, d);
       if (sr < 0.33 || sr > 3) continue;
       const lim = gap < 1.5 ? 0.6 : 0.4; if (iou < 0.2 && dist > lim) continue;
-      if (sg && tr.sig && Math.hypot(sg[0] - tr.sig[0], sg[1] - tr.sig[1], sg[2] - tr.sig[2]) > 90) continue;
+      if (sigFar(sg, tr.sig)) continue;
       const sc = iou + (lim - dist) - gap * 0.05; if (sc > bs) { bs = sc; best = tr; }
     }
     if (!best) return false;
@@ -1353,20 +1375,22 @@ function sharpness(C, b) {
   for (let y = 1; y < h - 1; y++) for (let x = 1; x < w - 1; x++) { const i = y * w + x, l = 4 * g[i] - g[i - 1] - g[i + 1] - g[i - w] - g[i + w]; s += l; s2 += l * l; n++; }
   return Math.sqrt(Math.max(0, s2 / n - (s / n) ** 2)) / (mean * 0.5 + 20);
 }
-function captureBest(tr, C, q) {
+function captureBest(tr, C, q, idOnly) {
   const b = tr.last, TWd = 384, THd = 240, ar = TWd / THd;
-  let rw = b.w * 1.28 * C.cw, rh = b.h * 1.28 * C.ch; if (rw / rh > ar) rh = rw / ar; else rw = rh * ar; rw = Math.min(rw, C.cw); rh = Math.min(rh, C.ch);
-  const rx = clamp((b.x + b.w / 2) * C.cw - rw / 2, 0, C.cw - rw), ry = clamp((b.y + b.h / 2) * C.ch - rh / 2, 0, C.ch - rh);
-  if (!tr.thumb) { tr.thumb = mk(); tr.thumb.width = TWd; tr.thumb.height = THd; }
-  const g = tr.thumb.getContext('2d', {willReadFrequently: true}); g.drawImage(C.cropSrc, rx, ry, rw, rh, 0, 0, TWd, THd);
-  const G = tr.thumbRegion = {x: rx / C.cw, y: ry / C.ch, w: rw / C.cw, h: rh / C.ch}; tr.thumbVBox = {x: b.x, y: b.y, w: b.w, h: b.h}; tr.thumbArea = b.w * C.sw * b.h * C.sh;
+  if (!idOnly) { // the card picture; a fresh view only for the ID model leaves it alone
+    let rw = b.w * 1.28 * C.cw, rh = b.h * 1.28 * C.ch; if (rw / rh > ar) rh = rw / ar; else rw = rh * ar; rw = Math.min(rw, C.cw); rh = Math.min(rh, C.ch);
+    const rx = clamp((b.x + b.w / 2) * C.cw - rw / 2, 0, C.cw - rw), ry = clamp((b.y + b.h / 2) * C.ch - rh / 2, 0, C.ch - rh);
+    if (!tr.thumb) { tr.thumb = mk(); tr.thumb.width = TWd; tr.thumb.height = THd; }
+    const g = tr.thumb.getContext('2d', {willReadFrequently: true}); g.drawImage(C.cropSrc, rx, ry, rw, rh, 0, 0, TWd, THd);
+    tr.thumbRegion = {x: rx / C.cw, y: ry / C.ch, w: rw / C.cw, h: rh / C.ch}; tr.thumbVBox = {x: b.x, y: b.y, w: b.w, h: b.h}; tr.thumbArea = b.w * C.sw * b.h * C.sh;
+  }
   // identity crop: whole object plus a margin, long side up to 416 px
   const mx = b.w * 0.08, my = b.h * 0.08, ix = clamp(b.x - mx, 0, 1), iy = clamp(b.y - my, 0, 1), iw = clamp(b.x + b.w + mx, 0, 1) - ix, ih = clamp(b.y + b.h + my, 0, 1) - iy;
   const pw = iw * C.cw, ph = ih * C.ch, k = Math.min(1.6, 416 / Math.max(pw, ph)), ow = Math.max(16, Math.round(pw * k)), oh = Math.max(16, Math.round(ph * k));
   if (!tr.idc) tr.idc = mk(); tr.idc.width = ow; tr.idc.height = oh;
   const ig = tr.idc.getContext('2d', {willReadFrequently: true}); ig.imageSmoothingQuality = 'high'; ig.drawImage(C.cropSrc, ix * C.cw, iy * C.ch, pw, ph, 0, 0, ow, oh);
   tr.idBox = {x: (b.x - ix) / iw * ow, y: (b.y - iy) / ih * oh, w: b.w / iw * ow, h: b.h / ih * oh}; tr.idVBox = {x: b.x, y: b.y, w: b.w, h: b.h}; tr.idPx = {w: b.w * C.sw, h: b.h * C.sh};
-  tr.best = {q, t: b.t}; tr.scene = C.l90;
+  tr.best = {q, t: b.t}; tr.scene = C.l90; tr.idSig = tr.sig ? tr.sig.slice() : null;
   if (tr.group === 'veh') {
     // body-panel band: below the windows, above the wheels
     const x0 = Math.floor(tr.idBox.x + tr.idBox.w * 0.12), x1 = Math.ceil(tr.idBox.x + tr.idBox.w * 0.88), y0 = Math.floor(tr.idBox.y + tr.idBox.h * 0.36), y1 = Math.ceil(tr.idBox.y + tr.idBox.h * 0.74);
@@ -1386,14 +1410,17 @@ function captureBest(tr, C, q) {
     }
   }
 }
-function considerBest(tr, C) {
+function considerBest(tr, C, t) {
   const b = tr.last, bw = b.w * C.sw, bh = b.h * C.sh; if (bw < 20 || bh < 20) return;
   const cut = b.x < 0.006 || b.y < 0.006 || b.x + b.w > 0.994 || b.y + b.h > 0.994;
   const size = tr.group === 'veh' ? Math.sqrt(bw * bh) / (0.22 * Math.min(C.sw, C.sh)) : bh / (0.32 * Math.max(C.sw, C.sh));
-  if (tr.best && Math.min(1.6, size) * (cut ? 0.3 : 1) * 3 < tr.best.q) return;
+  // a car the ID model looked at but could not name yet: every few seconds give it a fresh view (another angle, closer)
+  const fresh = tr.group === 'veh' && t != null && tr.attrRuns >= 1 && tr.attrRuns < 3 && !tr.fresh && !tr.attrBusy && !(tr.at && tr.at.make) && t - (tr.idRunT == null ? -1e9 : tr.idRunT) > 2.5 && !cut;
+  if (!fresh && tr.best && Math.min(1.6, size) * (cut ? 0.3 : 1) * 3 < tr.best.q) return;
   const ego = C.ego, mv = ego && ego.ok ? Math.hypot(ego.tx, ego.ty) / Math.max(C.dt, 0.03) : 0, mf = 1 / (1 + 5 * mv);
   const q = Math.pow(sharpness(C, b), 0.6) * Math.min(1.6, size) * tr.score * (cut ? 0.3 : 1) * mf;
   if (!tr.best || q > tr.best.q * 1.15) captureBest(tr, C, q);
+  else if (fresh && q >= tr.best.q * 0.5) { captureBest(tr, C, q, true); tr.fresh = true; }
 }
 function lightState(tr, C) {
   const b = tr.last, sw = Math.max(2, b.w * C.cw), sh = Math.max(2, b.h * C.ch);
@@ -1409,7 +1436,7 @@ function postFrame(tk, C, t, live) {
   let budget = live ? 3 : 10;
   const cand = tk.active.filter(tr => tr.last.t === t && tr.confirmed && !tr.self && (tr.group === 'veh' || tr.group === 'ped' || tr.group === 'bike'));
   cand.sort((a, b) => (a.best ? 1 : 0) - (b.best ? 1 : 0) || b.last.w * b.last.h - a.last.w * a.last.h);
-  for (const tr of cand) { if (budget <= 0) break; considerBest(tr, C); budget--; }
+  for (const tr of cand) { if (budget <= 0) break; considerBest(tr, C, t); budget--; }
   for (const tr of tk.active) {
     if (tr.last.t !== t || !tr.confirmed || tr.self) continue;
     const b = tr.last;
@@ -1621,7 +1648,7 @@ function resolveVeh(tr) {
     const ms = Object.entries(mp).sort((a, b) => b[1] - a[1]);
     if (ms.length && ms[0][1] >= 0.5 && ms[0][1] - (ms[1] ? ms[1][1] : 0) >= 0.3) { make = ms[0][0]; mmP = ms[0][1]; }
   }
-  tr.at = {color, body: model && L.make ? L.body : body, make, model, mmP};
+  tr.at = {color, body: model && L.make ? L.body : body, make, model, mmP, guess: L.make ? `${L.make} ${L.model}` : L.model, guessMake: L.make, guessP: p1};
 }
 function resolvePed(tr) {
   if (!Attr.ready) return;
@@ -1666,11 +1693,11 @@ function needsAttr(tr) {
   if (tr.attrRuns >= 3 || (tr.group !== 'veh' && tr.group !== 'ped')) return false;
   if (tr.group === 'veh' ? tr.idPx.w < 64 || tr.idVBox.w < 0.035 : tr.idPx.h < 110) return false; // too small in the frame to say anything reliable
   if (tr.attrRuns >= 1 && tr.at && tr.at.model && tr.at.mmP >= 0.7) return false; // already sure: spend the time on other cars
-  return !tr.attrQ || tr.best.q >= tr.attrQ * 1.5;
+  return !tr.attrQ || tr.best.q >= tr.attrQ * 1.5 || !!tr.fresh;
 }
 // One car = 1 image. One person = whole body, head (hair) and torso (top color), queued so live mode can spread them over frames.
 function attrJobsFor(tr, room) {
-  if (!tr.aq || !tr.aq.length) { tr.aq = tr.group === 'veh' ? ['v'] : ['F', 'H', 'T']; tr.attrQ = tr.best.q; tr.attrRuns++; }
+  if (!tr.aq || !tr.aq.length) { tr.aq = tr.group === 'veh' ? ['v'] : ['F', 'H', 'T']; tr.attrQ = tr.best.q; tr.attrRuns++; tr.fresh = false; tr.idRunT = Live.on ? nowT() : null; }
   const jobs = [], c = tr.idc, B = tr.idBox, tall = B.h / Math.max(1, B.w) > 1.6;
   const add = (part, x, y, w, h) => { const aid = ++aidSeq; attrMeta.set(aid, {tr, part, q: tr.best.q}); jobs.push({aid, data: letterbox224(c, x, y, Math.max(2, w), Math.max(2, h))}); };
   while (tr.aq.length && jobs.length < room) {
@@ -1810,7 +1837,9 @@ function liveTarget(now) {
   return t;
 }
 function liveFS(now) {
-  const sw = cam.videoWidth, sh = cam.videoHeight, FS = blankFS(layoutFor(sw, sh), cam, sw, sh), tk = Live.tk, rec = !!Live.rec;
+  const paused = Live.muted != null && now - Live.muted > 1;
+  const sw = cam.videoWidth, sh = cam.videoHeight, FS = blankFS(layoutFor(sw, sh), paused ? null : cam, sw, sh), tk = Live.tk, rec = !!Live.rec;
+  if (paused) FS.idleMsg = 'CAMERA PAUSED BY iOS';
   FS.mask = S.maskLive || (rec && S.maskPlates); FS.hideText = FS.mask; FS.tt = now; FS.t = rec ? now - Live.recT0 : now; FS.frame = Math.round(FS.t * 30); FS.clock = new Date(); FS.blink = (now % 1) < 0.6;
   FS.wall = tt => new Date(Date.now() - (now - tt) * 1000);
   const tg = S.mode === 'target' ? liveTarget(now) : null;
@@ -1829,7 +1858,7 @@ function liveFS(now) {
 }
 function idleFS() {
   const FS = blankFS(layoutFor(9, 16), null, 0, 0); FS.blink = false;
-  FS.idleMsg = tab === 'live' ? 'TAP START CAMERA TO GO LIVE' : 'CHOOSE A VIDEO TO SCAN';
+  FS.idleMsg = tab === 'live' ? (Live.offMsg || 'TAP START CAMERA TO GO LIVE') : 'CHOOSE A VIDEO TO SCAN';
   if (S.mode === 'host') FS.host = hostState(0, null);
   if (S.mode === 'target') FS.tgtInfo = {acquired: false};
   return finishFS(FS, tab === 'live');
@@ -1859,7 +1888,7 @@ function setupZoom(vt) {
     });
     box.appendChild(b);
   }
-  box.hidden = false;
+  box.hidden = false; requestAnimationFrame(fitCanvas);
 }
 async function startCamera() {
   if (Live.on || Live.starting) return;
@@ -1879,7 +1908,13 @@ async function startCamera() {
       if (again) { stream.getTracks().forEach(t => t.stop()); Live.stream = stream = await navigator.mediaDevices.getUserMedia({video: Object.assign({deviceId: {exact: again}}, camSize()), audio: true}).catch(() => navigator.mediaDevices.getUserMedia({video: {deviceId: {exact: again}}, audio: false})); cam.srcObject = stream; await cam.play().catch(() => {}); }
       else if (S.lens === 'tele') toast('No telephoto lens found on this iPhone. Using the main camera.');
     }
-    const vt = stream.getVideoTracks()[0], st = vt && vt.getSettings ? vt.getSettings() : {};
+    const vt = stream.getVideoTracks()[0], st = vt && vt.getSettings ? vt.getSettings() : {}, s0 = stream;
+    if (vt) {
+      vt.addEventListener('ended', () => { if (Live.on && Live.stream === s0) { stopCamera(); Live.offMsg = 'iOS TURNED THE CAMERA OFF // TAP START CAMERA'; draw(idleFS()); toast('iOS turned the camera off. Tap Start camera to go live again.', 4500); } });
+      vt.addEventListener('mute', () => { if (Live.stream === s0) Live.muted = nowT(); });
+      vt.addEventListener('unmute', () => { if (Live.stream === s0) { Live.muted = null; Live.ego.reset(); } });
+    }
+    Live.muted = null; Live.offMsg = '';
     setupZoom(vt);
     Live.fps = String(Math.round(st.frameRate || 30));
     Live.on = true; Live.t0 = performance.now() / 1000; Live.lastT = null; Live.jobs = []; Live.hostT0 = 0; Live.lock = null; Live.auto = null; Live.tgtStart = null; Live.tgtLast = null;
@@ -1902,7 +1937,7 @@ function liveLoop() {
   if (!Live.on) return;
   const now = nowT();
   if (cam.readyState >= 2 && cam.videoWidth) {
-    if (AI.ready && !Live.busy) liveDetect(now);
+    if (AI.ready && !Live.busy && Live.muted == null) liveDetect(now);
     liveAttrTick(now);
     if (now - Live.drawn < 0.03) { requestAnimationFrame(liveLoop); return; }
     Live.drawn = now;

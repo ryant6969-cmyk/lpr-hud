@@ -10,7 +10,7 @@ Tip: tap Share, then **Add to Home Screen** to run it full screen like an app. O
 
 - Finds cars, trucks, buses, motorcycles, people, bikes, traffic lights and stop signs, and tracks each one with a unit number. A car keeps its number, ID and plate when it's hidden for a moment behind a pole or another car, and a plate it already read brings back the same unit number.
 - Identifies what it sees, on the phone and for free:
-  - Cars: brand and model (for example MERCEDES-BENZ GLE, HONDA CIVIC, DODGE DURANGO), paint color and body style. When it's only sure of the brand it shows that, like "WHITE ACURA SEDAN".
+  - Cars: brand and model (for example MERCEDES-BENZ GLE, HONDA CIVIC, DODGE DURANGO), paint color and body style. When it's only sure of the brand it shows that, like "WHITE ACURA SEDAN", and the read card shows its best guess with a percentage ("POSSIBLE HONDA ACCORD // 38%"). A car it couldn't name yet gets another look from a new angle every few seconds.
   - People: man or woman, hair color (or hat, hood, bald) and top color.
   - Drops parts of your own car (side mirror, dashboard) that the detector mistakes for cars.
 - Labels what each one is doing:
