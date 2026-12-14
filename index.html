@@ -98,6 +98,10 @@ button{font:inherit;color:inherit;cursor:pointer}
   .rec.on i{width:26px;height:26px;border-radius:6px}
   .rec:disabled{opacity:.28}
   .stat{font-size:12px;line-height:1.35;color:var(--dim);font-variant-numeric:tabular-nums}
+  .zooms{display:flex;justify-content:center;gap:8px;margin:-2px 0 10px}
+  .zooms[hidden]{display:none}
+  .zb{min-width:44px;min-height:36px;padding:0 10px;border-radius:18px;border:0;background:rgba(255,255,255,.1);font-size:13px;font-weight:700;font-variant-numeric:tabular-nums;color:var(--ink)}
+  .zb[aria-pressed=true]{background:#ffd60a;color:#000}
   .stat.r{text-align:right}
   .vrow{display:flex;gap:8px;align-items:center}
   .vrow .pill{flex:1;padding:0 10px}
@@ -106,6 +110,7 @@ button{font:inherit;color:inherit;cursor:pointer}
   .tc{font-size:13px;font-variant-numeric:tabular-nums;color:var(--dim);white-space:nowrap}
   </style>
   <nav class="dock" id="dockLive">
+    <div class="zooms" id="zooms" hidden role="group" aria-label="Zoom"></div>
     <div class="dl">
       <button class="pill" id="camBtn" style="justify-self:start">Start camera</button>
       <button class="rec" id="recBtn" aria-label="Record" disabled><i></i></button>
@@ -189,7 +194,7 @@ button{font:inherit;color:inherit;cursor:pointer}
 
       <h3>Identification</h3>
       <label class="tog"><span>Identify cars and people<small>Make and model, car color and body, man or woman, hair, top color</small></span><input type="checkbox" data-k="attrOn"></label>
-      <p class="note">Free and runs on your iPhone. The first time, it downloads the ID model once (about 85 MB, best on Wi-Fi), then it's saved on the phone. Make and model only shows when the AI is confident.</p>
+      <p class="note">Free and runs on your iPhone. The first time, it downloads the ID model once (about 85 MB, best on Wi-Fi), then it's saved on the phone. Make and model show when the AI is confident.</p>
 
       <h3>Plates</h3>
       <label class="tog"><span>Mask plates in saved videos</span><input type="checkbox" data-k="maskPlates"></label>
@@ -209,7 +214,8 @@ button{font:inherit;color:inherit;cursor:pointer}
 
       <h3>Camera and AI</h3>
       <div class="g2">
-        <label>Lens<select data-k="lens"><option value="wide">1× main</option><option value="ultra">0.5× ultra wide</option></select></label>
+        <label>Lens<select data-k="lens"><option value="wide">1× main</option><option value="tele">Telephoto · best for plates</option><option value="ultra">0.5× ultra wide</option></select></label>
+        <label>Camera quality<select data-k="camRes"><option value="4k">4K · sharpest plates</option><option value="1080">1080p · cooler</option></select></label>
         <label>AI detail<select data-k="detail"><option value="fast">Fast</option><option value="balanced">Balanced</option><option value="max">Max</option></select></label>
         <label>Video size<select data-k="quality"><option value="1080">1080 × 1920</option><option value="720">720 × 1280</option></select></label>
         <label>Accent<select data-k="accent"><option value="red">Red</option><option value="amber">Amber</option><option value="ice">Ice</option></select></label>
@@ -239,7 +245,6 @@ let OR = null, objS = null, pdS = null, ocrS = null, attrS = null, BASE = '', at
 const KEEP = [0, 1, 2, 3, 5, 7, 9, 11];
 const NAMES = {0: 'person', 1: 'bicycle', 2: 'car', 3: 'motorcycle', 5: 'bus', 7: 'truck', 9: 'light', 11: 'stop'};
 const VEH = new Set([2, 3, 5, 7]);
-const ALPHA = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ_';
 const CM = [0.48145466, 0.4578275, 0.40821073], CSD = [0.26862954, 0.26130258, 0.27577711];
 const CACHE = 'lprhud-models-v2';
 const clamp = (v, a, b) => v < a ? a : v > b ? b : v;
@@ -249,6 +254,8 @@ self.onmessage = async e => {
   try {
     if (m.type === 'init') await init(m);
     else if (m.type === 'initAttr') { await setupEngine(m); await loadAttr(m.ver); }
+    else if (m.type === 'loadAttr') await loadAttr(m.ver);
+    else if (m.type === 'dropAttr') { if (attrS) { try { await attrS.release(); } catch (e) {} } attrS = null; attrLoading = null; postMessage({type: 'ready', what: 'attrDropped'}); }
     else if (m.type === 'detect') await detect(m);
   } catch (err) {
     postMessage({type: 'error', id: m.id == null ? null : m.id, message: String((err && err.message) || err)});
@@ -286,12 +293,12 @@ async function init(m) {
   await objS.run({[objS.inputNames[0]]: new OR.Tensor('float32', new Float32Array(3 * 64 * 64), [1, 3, 64, 64])});
   postMessage({type: 'ready', what: 'objects'});
   pdS = await OR.InferenceSession.create(await grab(BASE + 'models/plate_det.onnx?v=' + m.ver, 'plates'), OPT());
-  ocrS = await OR.InferenceSession.create(await grab(BASE + 'models/plate_ocr.onnx?v=' + m.ver, 'reader'), OPT());
+  ocrS = await OR.InferenceSession.create(await grab(BASE + 'models/plate_ocr_v2.onnx?v=' + m.ver, 'reader'), OPT());
   postMessage({type: 'ready', what: 'plates'});
 }
 async function loadAttr(ver) {
   if (attrS) return;
-  if (!attrLoading) attrLoading = (async () => { attrS = await OR.InferenceSession.create(await grab(BASE + 'models/attr_vision.onnx?v=' + ver, 'identity'), OPT()); postMessage({type: 'ready', what: 'attr'}); })();
+  if (!attrLoading) attrLoading = (async () => { attrS = await OR.InferenceSession.create(await grab(BASE + 'models/attr_sig2.onnx?v=' + ver, 'identity'), OPT()); postMessage({type: 'ready', what: 'attr'}); })();
   return attrLoading;
 }
 async function detect(m) {
@@ -300,8 +307,9 @@ async function detect(m) {
   const plates = [];
   if (pdS && ocrS) for (const j of m.jobs || []) plates.push(await runPlate(j));
   let attr = null;
-  if (attrS && m.attr && m.attr.length) attr = await runAttr(m.attr);
-  postMessage({type: 'result', id: m.id, dets, plates, attr, ms: performance.now() - t0}, attr ? [attr.emb.buffer] : []);
+  if (attrS && m.attr && m.attr.length) attr = await runAttr(m.attr, m.norm);
+  const tl = plates.filter(p => p.probs).map(p => p.probs.buffer); if (attr) tl.push(attr.emb.buffer);
+  postMessage({type: 'result', id: m.id, dets, plates, attr, ms: performance.now() - t0}, tl);
 }
 function iou(a, b) {
   const x1 = Math.max(a.x, b.x), y1 = Math.max(a.y, b.y), x2 = Math.min(a.x + a.w, b.x + b.w), y2 = Math.min(a.y + a.h, b.y + b.h);
@@ -339,7 +347,20 @@ function bil(src, w, h, x, y, out) {
   const a = (y0 * w + x0) * 4, b = (y0 * w + x1) * 4, c = (y1 * w + x0) * 4, d = (y1 * w + x1) * 4;
   for (let k = 0; k < 3; k++) { const top = src[a + k] + (src[b + k] - src[a + k]) * fx, bot = src[c + k] + (src[d + k] - src[c + k]) * fx; out[k] = top + (bot - top) * fy; }
 }
+// Area-averaged sample of the source rectangle (x0,y0,w,h) into an RGB uint8 image of ow x oh.
+function resample(src, W, H, x0, y0, w, h, ow, oh) {
+  const q = new Uint8Array(ow * oh * 3), sx = w / ow, sy = h / oh, n = Math.min(4, Math.max(1, Math.ceil(Math.max(sx, sy)))), px = [0, 0, 0];
+  for (let y = 0; y < oh; y++) for (let x = 0; x < ow; x++) {
+    let r = 0, g = 0, b = 0;
+    for (let v = 0; v < n; v++) for (let u = 0; u < n; u++) {
+      bil(src, W, H, x0 + (x + (u + 0.5) / n) * sx - 0.5, y0 + (y + (v + 0.5) / n) * sy - 0.5, px); r += px[0]; g += px[1]; b += px[2];
+    }
+    const k = (y * ow + x) * 3, nn = n * n; q[k] = r / nn; q[k + 1] = g / nn; q[k + 2] = b / nn;
+  }
+  return q;
+}
 async function runPlate(j) {
+  // 1) find the plate on the small car crop
   const S = 256, r = Math.min(S / j.w, S / j.h), nw = Math.round(j.w * r), nh = Math.round(j.h * r), dx = (S - nw) >> 1, dy = (S - nh) >> 1, n = S * S;
   const t = new Float32Array(3 * n).fill(114 / 255), px = [0, 0, 0];
   for (let y = 0; y < nh; y++) for (let x = 0; x < nw; x++) {
@@ -352,29 +373,20 @@ async function runPlate(j) {
   for (let i = 0; i < rows; i++) { const sc = D[i * cols + 6]; if (sc > 0.3 && (!best || sc > best.s)) best = {x1: D[i * cols + 1], y1: D[i * cols + 2], x2: D[i * cols + 3], y2: D[i * cols + 4], s: sc}; }
   if (!best) return {jid: j.jid, found: false};
   const x1 = clamp((best.x1 - dx) / r, 0, j.w - 1), y1 = clamp((best.y1 - dy) / r, 0, j.h - 1), x2 = clamp((best.x2 - dx) / r, 1, j.w), y2 = clamp((best.y2 - dy) / r, 1, j.h);
-  const pw = x2 - x1, ph = y2 - y1;
-  const box = {x: x1 / j.w, y: y1 / j.h, w: pw / j.w, h: ph / j.h};
-  if (pw < 8 || ph < 4) return {jid: j.jid, found: true, box, text: '', conf: 0};
-  const q = new Uint8Array(64 * 128 * 3);
-  for (let y = 0; y < 64; y++) for (let x = 0; x < 128; x++) {
-    bil(j.data, j.w, j.h, x1 + (x + 0.5) * pw / 128 - 0.5, y1 + (y + 0.5) * ph / 64 - 0.5, px);
-    const k = (y * 128 + x) * 3; q[k] = px[0]; q[k + 1] = px[1]; q[k + 2] = px[2];
-  }
-  const r2 = await ocrS.run({[ocrS.inputNames[0]]: new OR.Tensor('uint8', q, [1, 64, 128, 3])});
-  const P = r2[ocrS.outputNames[0]].data;
-  let text = '', sum = 0, cnt = 0;
-  for (let s = 0; s < 9; s++) {
-    let bi = 0, bp = 0;
-    for (let c = 0; c < 37; c++) { const p = P[s * 37 + c]; if (p > bp) { bp = p; bi = c; } }
-    if (ALPHA[bi] !== '_') { text += ALPHA[bi]; sum += bp; cnt++; }
-  }
-  return {jid: j.jid, found: true, box, text, conf: cnt ? sum / cnt : 0, det: best.s};
+  const box = {x: x1 / j.w, y: y1 / j.h, w: (x2 - x1) / j.w, h: (y2 - y1) / j.h};
+  // 2) read it from the full-resolution crop of the same car
+  const hi = j.hi || j.data, HW = j.hi ? j.hw : j.w, HH = j.hi ? j.hh : j.h;
+  const PX = box.x * HW, PY = box.y * HH, PW = box.w * HW, PH = box.h * HH;
+  if (PW < 16 || PH < 6) return {jid: j.jid, found: true, box, pw: PW, det: best.s};
+  const r2 = await ocrS.run({[ocrS.inputNames[0]]: new OR.Tensor('uint8', resample(hi, HW, HH, PX, PY, PW, PH, 128, 64), [1, 64, 128, 3])});
+  const T = r2.plate || r2[ocrS.outputNames[0]];
+  return {jid: j.jid, found: true, box, pw: PW, det: best.s, probs: new Float32Array(T.data), slots: T.dims[1] || 10};
 }
-async function runAttr(jobs) {
-  const N = jobs.length, P = 224 * 224, x = new Float32Array(N * 3 * P);
+async function runAttr(jobs, norm) {
+  const N = jobs.length, P = 224 * 224, x = new Float32Array(N * 3 * P), M = norm ? norm.mean : CM, SD = norm ? norm.std : CSD;
   jobs.forEach((j, k) => {
     const d = j.data, o = k * 3 * P;
-    for (let i = 0, q = 0; i < P; i++, q += 4) { x[o + i] = (d[q] / 255 - CM[0]) / CSD[0]; x[o + P + i] = (d[q + 1] / 255 - CM[1]) / CSD[1]; x[o + 2 * P + i] = (d[q + 2] / 255 - CM[2]) / CSD[2]; }
+    for (let i = 0, q = 0; i < P; i++, q += 4) { x[o + i] = (d[q] / 255 - M[0]) / SD[0]; x[o + P + i] = (d[q + 1] / 255 - M[1]) / SD[1]; x[o + 2 * P + i] = (d[q + 2] / 255 - M[2]) / SD[2]; }
   });
   const out = await attrS.run({[attrS.inputNames[0]]: new OR.Tensor('float32', x, [N, 3, 224, 224])});
   const e = out[attrS.outputNames[0]];
@@ -423,7 +435,7 @@ const DEF = {
   hostChecks: 'HOOD // RED PAINT\nMIRROR CAP // BODY COLOR\nLONG DOOR // 2-DOOR COUPE\nREAR BENCH // 5-SEAT\nSHIFTER // PISTOL-GRIP 8-SPD\nCLUSTER // TWIN-POD 7" TFT\nWHEEL BADGE // DODGE',
   attrOn: true,
   maskPlates: true, maskLive: false, showPeople: true, showLights: true, showScene: true, showSpeed: true,
-  camLabel: 'IPHONE', envText: '48°F // CLEAR', autoWx: true, lens: 'wide', detail: 'balanced', quality: '1080', accent: 'red', lat: null, lon: null
+  camLabel: 'IPHONE', envText: '48°F // CLEAR', autoWx: true, lens: 'wide', camRes: '4k', detail: 'balanced', quality: '1080', accent: 'red', lat: null, lon: null
 };
 const KEY = 'lprhud.v1';
 let S = (() => { let s = {}; try { s = JSON.parse(localStorage.getItem(KEY) || '{}') || {}; } catch (e) {} return Object.assign({}, DEF, s); })();
@@ -432,7 +444,7 @@ save();
 const handleU = () => (S.handle || 'TARGET').toUpperCase().replace(/^@/, '');
 const aliasU = () => { const h = handleU(); const parts = h.split(/[^A-Z0-9]+/).filter(Boolean); return parts.length > 1 ? parts.map(p => p[0]).join('').slice(0, 4) : h.slice(0, 3); };
 const DETAIL = {fast: {live: 320, video: 416, fps: 6}, balanced: {live: 384, video: 512, fps: 8}, max: {live: 480, video: 640, fps: 12}};
-const FOV = {wide: 68, ultra: 108};
+const FOV = {wide: 68, ultra: 108, tele: 16};
 
 /* ---------- colours ---------- */
 const ACC = {red: '#ff3b30', amber: '#ffb020', ice: '#5ac8fa'};
@@ -608,7 +620,7 @@ function drawLabelFor(d, r, FS, placed, B) {
       lines.push({t: `VEH ${pad(d.num)}  ${name || (make ? make + ' ' + body : body)}`, sz: 10, col: INK, w: 700});
       const s = stText(d.st), parts = [color, name ? body : '', s ? s[0] : ''].filter(Boolean);
       if (parts.length) lines.push({t: parts.join(' · '), sz: 9, col: s && d.st.moving ? INK : DIM});
-      if (d.plate) lines.push(FS.hideText ? {mask: true, sz: 9} : {t: `PLATE ${d.plate.text}  ${d.plate.conf.toFixed(2)}`, sz: 9, col: WARN, w: 700});
+      if (d.plate) lines.push(FS.hideText ? {mask: true, sz: 9} : d.plate.locked ? {t: `PLATE ${d.plate.text}  ${d.plate.conf.toFixed(2)}`, sz: 9, col: WARN, w: 700} : {t: `PLATE ${d.plate.text}  READING`, sz: 9, col: 'rgba(255,176,32,0.72)', w: 700});
       if (d.st && d.st.moving) bar = INK; else bar = 'rgba(255,255,255,0.55)';
       if (vehName(tr, FS)) bar = IDC;
     }
@@ -681,7 +693,7 @@ function drawHeader(FS) {
   let y = 38 * U;
   T(`LPR // MOBILE UNIT ${clip(S.unit, 6)}`, m, y, 18, INK, 700);
   y += 22 * U; T(FS.clockText, m, y, 12.5, INK);
-  const kv = (k, val, yy) => { T(k, m, yy, 10.5, DIM); T(clip(val, 36), m + 38 * U, yy, 10.5, INK); };
+  const kv = (k, val, yy) => { T(k, m, yy, 10.5, DIM); T(clip(val, 46), m + 38 * U, yy, 10.5, INK); };
   y += 19 * U; kv('CAM', FS.camLine, y);
   y += 15 * U; kv('ENV', FS.envLine, y);
   y += 15 * U; kv('SUN', FS.sunLine, y);
@@ -751,7 +763,7 @@ function targetCard(FS, R, wide) {
   corners(G.img, 12 * U, d ? A : FAINT, 2 * U);
   const row = rows(G);
   row('SUBJECT', handleU()); row('ALIAS', aliasU()); row('VEHICLE', (S.tgtVehicle || '').toUpperCase());
-  row('PLATE', (x, yy) => { const pl = I.track && I.track.plate && I.track.plate.text; if (pl && !FS.hideText) T(`${pl} // MATCH`, x, yy, 10, WARN, 700); else { const w = blocks(x, yy, 10, 7, INK); T(' MASKED // MATCH', x + w, yy, 10, INK, 700); } });
+  row('PLATE', (x, yy) => { const pa = I.track ? plateAt(I.track, FS) : null, pl = pa && pa.locked ? pa.text : ''; if (pl && !FS.hideText) T(`${pl} // MATCH`, x, yy, 10, WARN, 700); else { const w = blocks(x, yy, 10, 7, INK); T(' MASKED // MATCH', x + w, yy, 10, INK, 700); } });
   row('ACTIVITY', (S.activity || '').toUpperCase());
   row('TRACKED', acq ? `${fmtTrk(I.tracked)}  READS ${I.reads}` : '--:--.-  READS 0');
   row('STATUS', d ? (d.st && d.st.label !== 'MOVING' ? 'ACTIVE // STATIONARY' : 'ACTIVE // FOLLOWING') : acq ? 'LOST // REACQUIRING' : 'AWAITING MATCH', d ? A : acq ? WARN : DIM);
@@ -771,14 +783,14 @@ function scanCard(FS, R, wide) {
   T(clip(name, Math.floor((G.fr - G.fx) / (8.6 * U))), G.fx, ny, 14, tr ? INK : DIM, 700);
   const sub = !tr ? '' : named ? [vehColor(tr, FS), vehBody(tr, FS)].filter(Boolean).join(' · ') : idOn(tr, FS) && tr.at ? `MODEL // ${UNRES}` : S.attrOn ? 'IDENTIFYING' : '';
   ny += 15 * U; T(clip(sub || ' ', Math.floor((G.fr - G.fx) / (5.8 * U))), G.fx, ny, 9.5, named ? IDC : DIM, named ? 700 : 400);
-  const pl = tr && tr.plate && tr.plate.text && tr.plate.t != null && tr.plate.t <= FS.tt + 1e-6 ? tr.plate : null;
+  const pl = tr ? plateAt(tr, FS) : null;
   const py = ny + 26 * U, pw = Math.min(180 * U, G.fr - G.fx), ph = 26 * U;
   ctx.fillStyle = pl ? 'rgba(255,255,255,0.06)' : 'rgba(255,255,255,0.03)'; ctx.fillRect(G.fx, py - ph + 8 * U, pw, ph);
   ctx.strokeStyle = pl ? INK : FAINT; ctx.lineWidth = 1.4 * U; ctx.strokeRect(G.fx, py - ph + 8 * U, pw, ph);
-  if (pl && !FS.hideText) T(pl.text, G.fx + pw / 2, py + 1 * U, 16, INK, 700, 'center');
+  if (pl && !FS.hideText) T(pl.text, G.fx + pw / 2, py + 1 * U, 16, pl.locked ? INK : 'rgba(244,244,242,0.62)', 700, 'center');
   else if (pl) { const n = 7, w = n * 14 * U * 0.62; blocks(G.fx + (pw - w) / 2, py, 14, n, INK); }
   else T(tr ? 'NO PLATE READ' : 'SCANNING', G.fx + pw / 2, py - 2 * U, 10, DIM, 700, 'center');
-  if (pl) T(`CONF ${pl.conf.toFixed(2)}`, G.fx + pw + 10 * U, py - 2 * U, 9, WARN, 700);
+  if (pl) T(pl.locked ? `CONF ${pl.conf.toFixed(2)}` : 'READING', G.fx + pw + 10 * U, py - 2 * U, 9, WARN, 700);
   const row = rows({fx: G.fx, fy: py + 24 * U, fr: G.fr}, 15);
   row('STATUS', tr ? trStatus(tr, FS) : '--');
   row('READ AT', tr ? hhmmss(FS.wall(pl ? pl.t : tr.readT)) : '--:--:--');
@@ -814,10 +826,10 @@ function drawReads(FS, R) {
     const maxc = Math.floor(cw / (5.75 * U));
     let ty = cy + ch + 14 * U; T(clip(vehTitle(tr, FS), maxc), cx, ty, 9.5, INK, 700);
     ty += 13 * U;
-    const pl = tr.plate && tr.plate.text && tr.plate.t != null && tr.plate.t <= FS.tt + 1e-6;
+    const pa = plateAt(tr, FS), pl = !!pa;
     const st = trStatus(tr, FS), l2 = [vehName(tr, FS) ? vehColor(tr, FS) : '', st.split(' ~')[0]].filter(Boolean).join(' // ');
     T(clip(l2, pl ? Math.max(6, maxc - 9) : maxc), cx, ty, 8.5, DIM);
-    if (pl) { if (FS.hideText) blocks(cx + cw - 7 * 8.5 * U * 0.62, ty, 8.5, 7, WARN); else T(tr.plate.text, cx + cw, ty, 8.5, WARN, 700, 'right'); }
+    if (pl) { if (FS.hideText) blocks(cx + cw - 7 * 8.5 * U * 0.62, ty, 8.5, 7, WARN); else T(pa.text, cx + cw, ty, 8.5, pa.locked ? WARN : 'rgba(255,176,32,0.6)', 700, 'right'); }
     ty += 12.5 * U; T(clip(`${hhmmss(FS.wall(tr.readT))} // VEH ${pad(tr.num)}`, maxc), cx, ty, 8, FAINT);
   }
 }
@@ -910,14 +922,15 @@ function startAttrWorker() {
   w.onerror = e => { AI.attrErr = e.message || 'ID engine stopped'; uiAI(); };
   w.postMessage(Object.assign({type: 'initAttr', engineLabel: 'engine2'}, enginePayload()));
 }
-function attrReq(ajobs) {
+function attrReq(ajobs, w) {
+  w = w || AI.w2;
   return new Promise((res, rej) => {
-    if (!AI.w2) { rej(new Error('ID model not loaded')); return; }
+    if (!w) { rej(new Error('ID model not loaded')); return; }
     const id = ++AI.seq; AI.cb.set(id, {res, rej});
-    AI.w2.postMessage({type: 'detect', id, jobs: [], attr: ajobs.map(a => ({aid: a.aid, data: a.data}))}, ajobs.map(a => a.data.buffer));
+    w.postMessage({type: 'detect', id, jobs: [], attr: ajobs.map(a => ({aid: a.aid, data: a.data})), norm: Attr.norm}, ajobs.map(a => a.data.buffer));
   });
 }
-const totalMB = () => S.attrOn ? 118 : 33.5;
+const totalMB = () => S.attrOn ? 117 : 36.5;
 function ensureAI() {
   if (AI.p) return AI.p;
   AI.p = new Promise((res, rej) => {
@@ -927,7 +940,7 @@ function ensureAI() {
     w.onmessage = e => {
       const m = e.data; if (settle(m)) return;
       if (m.type === 'progress') { AI.prog[m.label] = m.got; uiAI(); }
-      else if (m.type === 'ready') { if (m.what === 'objects') { AI.ready = true; res(); } else if (m.what === 'plates') { AI.plates = true; startAttrWorker(); } uiAI(); }
+      else if (m.type === 'ready') { if (m.what === 'objects') { AI.ready = true; res(); } else if (m.what === 'plates') { AI.plates = true; startAttrWorker(); } else if (m.what === 'attr') AI.attrMain = true; else if (m.what === 'attrDropped') AI.attrMain = false; uiAI(); }
       else if (m.type === 'error') { AI.err = m.message; if (!AI.ready) rej(new Error(m.message)); uiAI(); }
     };
     w.onerror = e => { AI.err = e.message || 'The AI engine stopped'; if (!AI.ready) rej(new Error(AI.err)); uiAI(); };
@@ -963,8 +976,8 @@ function capture(src, sw, sh, long, live) {
   for (let i = 0, j = 0; i < gray.length; i++, j += 4) { const v = small[j] * 0.299 + small[j + 1] * 0.587 + small[j + 2] * 0.114; gray[i] = v; hist[Math.min(63, v >> 2)]++; }
   let acc = 0, l90 = 1; for (let i = 0; i < 64; i++) { acc += hist[i]; if (acc >= gray.length * 0.9) { l90 = (i * 4 + 2) / 255; break; } }
   let cropSrc = src, cw = sw, ch = sh;
-  if (live) { const k = Math.min(1, 1920 / Math.max(sw, sh)); cw = Math.round(sw * k); ch = Math.round(sh * k); if (cv.snap.width !== cw || cv.snap.height !== ch) { cv.snap.width = cw; cv.snap.height = ch; } X.snap.drawImage(src, 0, 0, sw, sh, 0, 0, cw, ch); cropSrc = cv.snap; }
-  const f = (Math.max(sw, sh) / 2) / Math.tan((FOV[S.lens] || 68) * Math.PI / 360);
+  if (live) { const k = Math.min(1, 3840 / Math.max(sw, sh)); cw = Math.round(sw * k); ch = Math.round(sh * k); if (cv.snap.width !== cw || cv.snap.height !== ch) { cv.snap.width = cw; cv.snap.height = ch; } X.snap.drawImage(src, 0, 0, sw, sh, 0, 0, cw, ch); cropSrc = cv.snap; }
+  const f = (Math.max(sw, sh) / 2) / Math.tan((FOV[S.lens] || 68) * Math.PI / 360) * (live ? Live.zoom || 1 : 1);
   return {img, lb: {s, dx, dy, sw, sh}, small, gray, gw, gh, cropSrc, cw, ch, sw, sh, f, gpsV: null, l90, ego: null, dt: 0};
 }
 
@@ -1133,7 +1146,13 @@ class Tracker {
     if (dt > 0) {
       const a = 1 - Math.exp(-dt / 0.25);
       tr.vx += ((d.x + d.w / 2 - L.x - L.w / 2) / dt - tr.vx) * a; tr.vy += ((d.y + d.h / 2 - L.y - L.h / 2) / dt - tr.vy) * a; tr.vs += (Math.log((d.w * d.h) / (L.w * L.h)) / 2 / dt - tr.vs) * a;
-      if (ego && ego.ok && L.t === prevT) this.motion(tr, L, ob, ego, dt, C);
+      if (ego && ego.ok && L.t === prevT) {
+        this.motion(tr, L, ob, ego, dt, C);
+        const em = (Math.hypot(ego.tx, ego.ty) + Math.abs(ego.a)) / dt, bm = (Math.hypot(d.x + d.w / 2 - L.x - L.w / 2, d.y + d.h / 2 - L.y - L.h / 2) + Math.abs(Math.log(d.h / L.h)) * 0.5) / dt;
+        const edge = d.x < 0.06 || d.x + d.w > 0.94 || d.y + d.h > 0.97; // mirrors and dashboards hug the frame edges; a car ahead does not
+        if (em > 0.1) tr.selfT = edge && bm < em * 0.15 ? (tr.selfT || 0) + dt : Math.max(0, (tr.selfT || 0) - dt);
+        if (tr.group === 'veh' && tr.selfT > 0.9) tr.self = true;
+      }
     }
     tr.obs.push(ob); if (!this.o.history && tr.obs.length > 30) tr.obs.splice(0, tr.obs.length - 30);
     tr.last = ob; tr.hits++;
@@ -1158,18 +1177,19 @@ class Tracker {
       px = c0x + ego.a * (c0x - W / 2) + ego.tx * W; py = c0y + ego.a * (c0y - H / 2) + ego.ty * H;
       close = Math.log(k / (1 + ego.a)) / dt * Z; lon = close;
     }
-    if (hm < 70) lon = null;
+    if (hm < 50) lon = null; // too small to measure distance change
     const rx = (c1x - px) / hm * hR / dt, ry = (c1y - py) / hm * hR / dt * 0.5, m = tr.m;
     const a = 1 - Math.exp(-dt / (tr.group === 'ped' ? 0.7 : 0.5)), al = 1 - Math.exp(-dt / 0.9);
     m.lat += (rx - m.lat) * a; m.vy += (ry - m.vy) * a;
-    if (lon != null) { m.lon += (lon - m.lon) * al; m.lonOk = true; } else m.lon *= 1 - al;
+    if (lon != null) { m.lon += (lon - m.lon) * al; m.lonOk = true; m.lonT = B.t; } else m.lon *= 1 - al;
     m.close += (close - m.close) * al; m.n++;
     tr.rvx += ((c1x - px) / W / dt - tr.rvx) * a; tr.rvy += ((c1y - py) / H / dt - tr.rvy) * a;
     this.classify(tr, ego.fwd, B.t);
   }
   classify(tr, fwd, t) {
     const m = tr.m; if (m.n < 4) { tr.st = null; return; }
-    const g = tr.group, dz = g === 'ped' ? 0.6 : 2.2, l0 = m.lonOk ? m.lon : 0, lon = Math.sign(l0) * Math.max(0, Math.abs(l0) - dz), spd = Math.hypot(m.lat, lon, m.vy);
+    const lonFresh = m.lonOk && t - (m.lonT == null ? -9 : m.lonT) < 0.6;
+    const g = tr.group, dz = g === 'ped' ? 0.6 : 2.2, l0 = lonFresh ? m.lon : 0, lon = Math.sign(l0) * Math.max(0, Math.abs(l0) - dz), spd = Math.hypot(m.lat, lon, m.vy);
     const on = g === 'ped' ? 0.8 : g === 'bike' ? 1.6 : 2.4, off = g === 'ped' ? 0.45 : g === 'bike' ? 0.9 : 1.4;
     const want = m.moving ? spd > off : spd > on;
     if (want !== m.moving) { if (++m.flip >= 3) { m.moving = want; m.flip = 0; } } else m.flip = 0;
@@ -1180,7 +1200,13 @@ class Tracker {
     if (g === 'ped') label = m.moving ? (spd > 2.6 ? 'RUNNING' : 'WALKING') : 'STANDING';
     else if (g === 'bike') label = m.moving ? 'RIDING' : 'STOPPED';
     else label = m.moving ? 'MOVING' : t - m.movedAt < 12 ? 'STOPPED' : 'PARKED';
-    tr.st = {label, dir, mph: m.moving ? Math.max(1, Math.round(spd * 2.237)) : null, moving: m.moving};
+    // Shown speed has no deadband, and only appears when the along-the-road part was measured (or the motion is sideways).
+    let mph = null;
+    if (m.moving && (lonFresh || Math.abs(m.lat) >= Math.abs(l0) * 0.8)) {
+      const raw = Math.hypot(m.lat, l0, m.vy); m.sp = m.sp == null ? raw : m.sp + (raw - m.sp) * 0.15;
+      const v = Math.round(m.sp * 2.237); if (v >= 1 && v <= 95) mph = v;
+    } else if (!m.moving) m.sp = null;
+    tr.st = {label, dir, mph, moving: m.moving};
   }
 }
 
@@ -1261,11 +1287,11 @@ function lightState(tr, C) {
 }
 function postFrame(tk, C, t, live) {
   let budget = live ? 3 : 10;
-  const cand = tk.active.filter(tr => tr.last.t === t && tr.confirmed && (tr.group === 'veh' || tr.group === 'ped' || tr.group === 'bike'));
+  const cand = tk.active.filter(tr => tr.last.t === t && tr.confirmed && !tr.self && (tr.group === 'veh' || tr.group === 'ped' || tr.group === 'bike'));
   cand.sort((a, b) => (a.best ? 1 : 0) - (b.best ? 1 : 0) || b.last.w * b.last.h - a.last.w * a.last.h);
   for (const tr of cand) { if (budget <= 0) break; considerBest(tr, C); budget--; }
   for (const tr of tk.active) {
-    if (tr.last.t !== t || !tr.confirmed) continue;
+    if (tr.last.t !== t || !tr.confirmed || tr.self) continue;
     const b = tr.last;
     if (tr.group === 'veh') {
       if (tr.readT == null && tr.thumb && b.w * C.sw >= Math.max(48, C.sw * 0.06)) {
@@ -1278,21 +1304,65 @@ function postFrame(tk, C, t, live) {
 }
 
 /* ---------- plates ---------- */
+// Every read of a car's plate is kept as per-character probabilities. Reads are fused across frames,
+// then decoded with the New York format (3 letters, 4 numbers) when that fits, so 6/G, 5/S, 0/O mix-ups get fixed.
 let jid = 0; const jobMeta = new Map();
+const PALPHA = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ_', PAD = 36;
+const cvHi = mk(), XHi = cvHi.getContext('2d', {willReadFrequently: true});
 function plateJobs(tk, C, t, max, live) {
   if (!AI.plates) return [];
-  const out = [], cands = tk.active.filter(tr => tr.group === 'veh' && tr.confirmed && tr.last.t === t && tr.last.w * C.sw >= 90 && t - tr.plateTry > (live ? 0.45 : 0.24) && !(tr.plate && tr.plate.n >= 5 && tr.plate.conf > 0.92));
-  cands.sort((a, b) => ((a.plate ? 1 : 0) - (b.plate ? 1 : 0)) || (b.last.w * b.last.h - a.last.w * a.last.h));
+  const gap = live ? 0.16 : 0.1;
+  const out = [], cands = tk.active.filter(tr => tr.group === 'veh' && tr.confirmed && !tr.self && tr.last.t === t && tr.last.w * C.sw >= 70 && t - tr.plateTry > gap && !(tr.plate && tr.plate.n >= 12 && tr.plate.conf > 0.97));
+  // cars with a plate in progress first, then the biggest
+  cands.sort((a, b) => ((b.pread ? 1 : 0) - (a.pread ? 1 : 0)) || (b.last.w * b.last.h - a.last.w * a.last.h));
   for (const tr of cands.slice(0, max)) {
     const b = tr.last, x0 = clamp(b.x - b.w * 0.06, 0, 1), y0 = clamp(b.y - b.h * 0.06, 0, 1), x1 = clamp(b.x + b.w * 1.06, 0, 1), y1 = clamp(b.y + b.h * 1.06, 0, 1);
     const region = {x: x0, y: y0, w: x1 - x0, h: y1 - y0}, pw = region.w * C.cw, ph = region.h * C.ch; if (pw < 24 || ph < 16) continue;
+    const sx = region.x * C.cw, sy = region.y * C.ch;
     const k = Math.min(1, 352 / Math.max(pw, ph)), ow = Math.max(16, Math.round(pw * k)), oh = Math.max(16, Math.round(ph * k));
-    cv.crop.width = ow; cv.crop.height = oh; X.crop.drawImage(C.cropSrc, region.x * C.cw, region.y * C.ch, pw, ph, 0, 0, ow, oh);
-    const id = ++jid; jobMeta.set(id, {tr, region, vbox: {x: b.x, y: b.y, w: b.w, h: b.h}});
-    out.push({jid: id, data: X.crop.getImageData(0, 0, ow, oh).data, w: ow, h: oh}); tr.plateTry = t;
+    cv.crop.width = ow; cv.crop.height = oh; X.crop.imageSmoothingQuality = 'high'; X.crop.drawImage(C.cropSrc, sx, sy, pw, ph, 0, 0, ow, oh);
+    const kh = Math.min(1, 1100 / Math.max(pw, ph)), hw = Math.max(16, Math.round(pw * kh)), hh = Math.max(16, Math.round(ph * kh));
+    cvHi.width = hw; cvHi.height = hh; XHi.imageSmoothingQuality = 'high'; XHi.drawImage(C.cropSrc, sx, sy, pw, ph, 0, 0, hw, hh);
+    const id = ++jid; jobMeta.set(id, {tr, region, vbox: {x: b.x, y: b.y, w: b.w, h: b.h}, scale: kh});
+    out.push({jid: id, data: X.crop.getImageData(0, 0, ow, oh).data, w: ow, h: oh, hi: XHi.getImageData(0, 0, hw, hh).data, hw, hh}); tr.plateTry = t;
   }
   return out;
 }
+function readOf(P, S) {
+  let text = '', L = 0, g = 0;
+  for (let s = 0; s < S; s++) { let bi = 0, bp = 0; for (let c = 0; c < 37; c++) { const p = P[s * 37 + c]; if (p > bp) { bp = p; bi = c; } } if (bi !== PAD) { text += PALPHA[bi]; L = s + 1; } if (s <= L) g += Math.log(Math.max(1e-6, bp)); }
+  return {text, L, conf: Math.exp(g / Math.max(1, Math.min(S, L + 1)))};
+}
+function decodePlate(Q, S, L, tmpl) {
+  let lp = 0, text = ''; const ps = [];
+  for (let s = 0; s < L; s++) {
+    let bi = -1, bv = -1;
+    for (let c = 0; c < PAD; c++) { if (tmpl && ((tmpl[s] === 'D') !== (c < 10))) continue; const v = Q[s * 37 + c]; if (v > bv) { bv = v; bi = c; } }
+    lp += Math.log(Math.max(1e-6, bv)); text += PALPHA[bi]; ps.push(bv);
+  }
+  if (L < S) lp += Math.log(Math.max(1e-6, Q[L * 37 + PAD]));
+  return {text, ps, lp, tmpl};
+}
+function fusePlate(tr) {
+  const R = tr.preads; if (!R || !R.length) return null;
+  const wl = {}; for (const r of R) wl[r.L] = (wl[r.L] || 0) + r.w;
+  let L = 0, bw = 0; for (const k in wl) if (wl[k] > bw) { bw = wl[k]; L = +k; }
+  if (L < 4 || L > 8) return null;
+  const use = R.filter(r => r.L === L), S = use[0].S;
+  if (!use.some(r => /[0-9]/.test(r.text || ''))) return null;
+  let W = 0, W2 = 0; for (const r of use) { W += r.w; W2 += r.w * r.w; }
+  const neff = W * W / W2, kap = Math.min(3, 1 + 0.3 * (neff - 1)), LP = new Float32Array(S * 37);
+  for (const r of use) for (let i = 0; i < S * 37; i++) LP[i] += r.w * Math.log(Math.max(1e-6, r.P[i]));
+  const Q = new Float32Array(S * 37);
+  for (let s = 0; s < S; s++) { let mx = -1e9; for (let c = 0; c < 37; c++) mx = Math.max(mx, LP[s * 37 + c] / W * kap); let z = 0; for (let c = 0; c < 37; c++) { const e = Math.exp(LP[s * 37 + c] / W * kap - mx); Q[s * 37 + c] = e; z += e; } for (let c = 0; c < 37; c++) Q[s * 37 + c] /= z; }
+  let best = decodePlate(Q, S, L, null);
+  if (L === 7) { const ny = decodePlate(Q, S, L, 'LLLDDDD'); if (ny.lp >= best.lp - 3) best = ny; }
+  const conf = Math.exp(best.lp / (L + (L < S ? 1 : 0)));
+  return {text: best.text, ps: best.ps, conf, n: use.length, neff, ny: best.tmpl === 'LLLDDDD'};
+}
+const plateFmt = (text, ny) => ny && text.length === 7 ? text.slice(0, 3) + '-' + text.slice(3) : text;
+// What the HUD shows while a plate is still being read: sure characters, the rest as blocks.
+const plateMasked = f => { let s = ''; f.text.split('').forEach((c, i) => { s += f.ps[i] >= 0.6 ? c : '▒'; }); return plateFmt(s, f.ny); };
 function applyPlates(tk, plates, t) {
   for (const p of plates || []) {
     const m = jobMeta.get(p.jid); jobMeta.delete(p.jid); if (!m || !p.found) continue;
@@ -1300,23 +1370,41 @@ function applyPlates(tk, plates, t) {
     const rel = {x: (px - vb.x) / vb.w, y: (py - vb.y) / vb.h, w: p.box.w * m.region.w / vb.w, h: p.box.h * m.region.h / vb.h};
     if (rel.x < -0.1 || rel.y < -0.1 || rel.x + rel.w > 1.1 || rel.y + rel.h > 1.1) continue;
     tr.plateRel = tr.plateRel ? {x: lerp(tr.plateRel.x, rel.x, 0.4), y: lerp(tr.plateRel.y, rel.y, 0.4), w: lerp(tr.plateRel.w, rel.w, 0.4), h: lerp(tr.plateRel.h, rel.h, 0.4)} : rel;
-    const txt = (p.text || '').replace(/[^A-Z0-9]/g, '');
-    if (txt.length < 3 || txt.length > 8 || p.conf < 0.5) continue;
-    const P = tr.plate || (tr.plate = {votes: {}, text: '', conf: 0, n: 0, t: null}), v = P.votes[txt] || (P.votes[txt] = {s: 0, n: 0});
-    v.s += p.conf; v.n++; P.n++;
-    let best = null; for (const k in P.votes) if (!best || P.votes[k].s > P.votes[best].s) best = k;
-    P.text = best; P.conf = P.votes[best].s / P.votes[best].n;
-    if (P.t == null && P.conf >= 0.6) { P.t = t; tk.counts.plates++; }
+    if (!p.probs) continue;
+    const S = p.slots || 10, rd = readOf(p.probs, S);
+    if (rd.L < 4 || rd.conf < 0.3) continue; // the reader abstained or saw a blur
+    const srcW = p.pw / (m.scale || 1), w = rd.conf * rd.conf * Math.min(1.5, srcW / 60) * (p.det || 0.5);
+    (tr.preads || (tr.preads = [])).push({P: p.probs, S, L: rd.L, w, t, text: rd.text});
+    if (tr.preads.length > 24) { tr.preads.sort((a, b) => b.w - a.w); tr.preads.length = 20; }
+    const f = fusePlate(tr); if (!f) continue;
+    tr.pread = {disp: plateMasked(f), conf: f.conf, t};
+    (tr.phist || (tr.phist = [])).push({t, disp: tr.pread.disp, conf: f.conf, locked: false});
+    const locked = (f.conf >= 0.8 && f.neff >= 1.8) || f.conf >= 0.93;
+    if (locked) {
+      const P = tr.plate || (tr.plate = {t: null});
+      P.text = plateFmt(f.text, f.ny); P.conf = f.conf; P.n = f.n;
+      if (P.t == null) { P.t = t; tk.counts.plates++; }
+      tr.phist[tr.phist.length - 1] = {t, disp: P.text, conf: f.conf, locked: true};
+    }
   }
+}
+// Plate state at time tt: a locked read, a partial read in progress, or nothing.
+function plateAt(tr, FS) {
+  if (!FS.video) { if (tr.plate && tr.plate.t != null) return {text: tr.plate.text, conf: tr.plate.conf, locked: true}; return tr.pread && FS.tt - tr.pread.t < 1.5 ? {text: tr.pread.disp, conf: tr.pread.conf, locked: false} : null; }
+  const h = tr.phist; if (!h || !h.length || h[0].t > FS.tt + 1e-6) return null;
+  if (tr.plate && tr.plate.t != null && tr.plate.t <= FS.tt + 1e-6) return {text: tr.plate.text, conf: tr.plate.conf, locked: true};
+  let lo = 0, hi = h.length - 1; while (lo < hi) { const mid = (lo + hi + 1) >> 1; if (h[mid].t <= FS.tt + 1e-6) lo = mid; else hi = mid - 1; }
+  return {text: h[lo].disp, conf: h[lo].conf, locked: false};
 }
 
 /* ---------- on-device identity (TinyCLIP zero-shot) ---------- */
-const Attr = {ready: false, E: null, G: null, dim: 512, loading: null};
+const Attr = {ready: false, E: null, G: null, dim: 768, loading: null, norm: null, squash: true};
 function loadAttrLabels() {
   if (Attr.loading) return Attr.loading;
   Attr.loading = (async () => {
-    const [j, b] = await Promise.all([fetch(`models/attr_labels.json?v=${VER}`).then(r => r.json()), fetch(`models/attr_text.bin?v=${VER}`).then(r => r.arrayBuffer())]);
-    Attr.G = {}; for (const g of j.groups) Attr.G[g.name] = g; Attr.dim = j.dim; Attr.E = new Float32Array(b); Attr.ready = true;
+    const [j, b] = await Promise.all([fetch(`models/attr_sig2_labels.json?v=${VER}`).then(r => r.json()), fetch(`models/attr_sig2_text.bin?v=${VER}`).then(r => r.arrayBuffer())]);
+    Attr.G = {}; for (const g of j.groups) Attr.G[g.name] = g; Attr.dim = j.dim; Attr.E = new Float32Array(b);
+    Attr.norm = {mean: j.mean, std: j.std}; Attr.squash = j.resize === 'squash'; Attr.ready = true;
   })().catch(e => { Attr.loading = null; console.warn('labels', e); });
   return Attr.loading;
 }
@@ -1343,36 +1431,45 @@ function famColor(f, px) { const dark = px.L < 0.38; return f === 'r' ? (dark ? 
 function vehAllowed(l, maj) { if (maj === 'motorcycle') return l.body === 'MOTORCYCLE'; if (maj === 'bus') return l.body === 'BUS'; if (maj === 'truck') return l.body !== 'MOTORCYCLE' && l.body !== 'BUS'; return !['BUS', 'SEMI', 'BOX TRUCK', 'MOTORCYCLE', 'TRUCK'].includes(l.body); }
 function resolveVeh(tr) {
   const e = unit(tr.ae); if (!e || !Attr.ready) return;
+  // Parts of our own car (side mirror, dashboard, window frame) get detected as cars: drop them.
+  if (Attr.G.junk) {
+    const pj = probs('junk', e), JL = Attr.G.junk.labels; let sj = 0; for (let i = 0; i < pj.length; i++) if (JL[i] === 'JUNK') sj += pj[i];
+    const b = tr.idVBox || tr.last, edge = b.x < 0.06 || b.x + b.w > 0.94 || b.y + b.h > 0.97;
+    if (sj >= 0.85 || (sj >= 0.6 && edge)) { tr.self = true; return; }
+  }
   const maj = majorOf(tr), ok = BODY_OK[maj];
   // body type: CLIP likelihoods times how common each body style is on US roads
   const BL = Attr.G.body.labels, pb = probs('body', e, ok ? l => ok.includes(l) : null);
-  for (let i = 0; i < pb.length; i++) pb[i] *= Math.sqrt(BODY_PRIOR[BL[i]] || 0.02);
+  for (let i = 0; i < pb.length; i++) pb[i] *= Math.pow(BODY_PRIOR[BL[i]] || 0.02, 0.25);
   const body = BL[top2(pb)[0]];
   const pc = probs('color', e), CL = Attr.G.color.labels, [c1] = top2(pc); let color = CL[c1]; const cp = pc[c1];
   const px = tr.px;
-  if (px) {
-    // Paint: the pixels decide colored vs neutral and the hue; CLIP only refines the shade.
+  if (px && cp < 0.6) {
+    // The ID model is unsure: let the paint pixels decide colored vs neutral (and the hue), the model the exact shade.
     if (px.fs >= 0.18) {
-      const fam = hueFam(px.hue); color = famColor(fam, px);
-      if (fam === 'y' || fam === 'o') { let best = null, bp = 0; CL.forEach((c, i) => { if (FAM[c] === fam && pc[i] > bp) { bp = pc[i]; best = c; } }); if (best && bp >= 0.1) color = best; }
+      const fam = hueFam(px.hue);
+      if (FAM[color] !== fam && !ACHRO[color] && cp >= 0.35) { /* the model sees another paint color: red taillights skew the pixels */ }
+      else if (ACHRO[color] && cp >= 0.35 && px.fs < 0.3) { /* mostly neutral paint with colored trim */ }
+      else { let best = null, bp = 0; CL.forEach((c, i) => { if (FAM[c] === fam && pc[i] > bp) { bp = pc[i]; best = c; } }); color = best && bp >= 0.04 ? best : famColor(fam, px); }
     } else if (!(px.fs >= 0.08 && !ACHRO[color] && cp >= 0.5)) {
-      // neutral paint: CLIP's white/silver/gray/black odds times how bright the panels are against the scene
+      // neutral paint: the model's white/silver/gray/black odds times how bright the panels are against the scene
       const nb = px.L / Math.max(0.3, px.scene); let bs = -1;
       for (const c in AMU) { const z = (nb - AMU[c]) / ASD[c], sc = Math.max(0.02, pc[CL.indexOf(c)]) * Math.exp(-0.5 * z * z); if (sc > bs) { bs = sc; color = c; } }
     }
   }
+
   // make and model: only named when the model is sure AND agrees with the body type it sees; otherwise brand only, otherwise nothing
   const VL = Attr.G.vehicle.labels, pv = probs('vehicle', e, l => vehAllowed(l, maj));
   let sum = 0; for (let i = 0; i < pv.length; i++) { if (RARE[VL[i].make]) pv[i] *= 0.35; sum += pv[i]; }
   for (let i = 0; i < pv.length; i++) pv[i] /= sum || 1;
   const [v1, v2] = top2(pv), L = VL[v1], p1 = pv[v1], p2 = v2 >= 0 ? pv[v2] : 0;
   let make = '', model = '', mmP = 0;
-  if (!L.make) { if (p1 >= 0.93) { model = L.model; mmP = p1; } }
-  else if (p1 >= 0.65 && p1 - p2 >= 0.35 && L.body === body) { make = L.make; model = L.model; mmP = p1; }
+  if (!L.make) { if (p1 >= 0.9) { model = L.model; mmP = p1; } }
+  else if (p1 >= 0.45 && p1 - p2 >= 0.25) { make = L.make; model = L.model; mmP = p1; }
   if (!model) {
     const mp = {}; VL.forEach((l, i) => { if (l.make) mp[l.make] = (mp[l.make] || 0) + pv[i]; });
     const ms = Object.entries(mp).sort((a, b) => b[1] - a[1]);
-    if (ms.length && ms[0][1] >= 0.8 && (ms[1] ? ms[1][1] : 0) <= 0.12) { make = ms[0][0]; mmP = ms[0][1]; }
+    if (ms.length && ms[0][1] >= 0.6 && ms[0][1] - (ms[1] ? ms[1][1] : 0) >= 0.3) { make = ms[0][0]; mmP = ms[0][1]; }
   }
   tr.at = {color, body: model && L.make ? L.body : body, make, model, mmP};
 }
@@ -1402,7 +1499,9 @@ function regionPx(c, x, y, w, h, scene) {
   return {L: Ls[Math.floor(Ls.length * 0.5)], S: sS / n, fs: ns / n, hue: hi * 15 + 7.5, scene: scene || 0.85};
 }
 function letterbox224(srcCanvas, sx, sy, sw, sh) {
-  cv.a.width = 224; cv.a.height = 224; X.a.fillStyle = 'rgb(124,116,104)'; X.a.fillRect(0, 0, 224, 224);
+  cv.a.width = 224; cv.a.height = 224;
+  if (Attr.squash) { X.a.imageSmoothingQuality = 'high'; X.a.drawImage(srcCanvas, sx, sy, sw, sh, 0, 0, 224, 224); return X.a.getImageData(0, 0, 224, 224).data; } // SigLIP was trained on stretched squares
+  X.a.fillStyle = 'rgb(124,116,104)'; X.a.fillRect(0, 0, 224, 224);
   const s = 224 / Math.max(sw, sh), w = Math.max(1, Math.round(sw * s)), h = Math.max(1, Math.round(sh * s));
   X.a.imageSmoothingQuality = 'high'; X.a.drawImage(srcCanvas, sx, sy, sw, sh, (224 - w) >> 1, (224 - h) >> 1, w, h);
   return X.a.getImageData(0, 0, 224, 224).data;
@@ -1457,7 +1556,7 @@ function pickAttrJobs(list, maxImages) {
 /* ---------- live identity scheduling (runs in its own worker, never blocks tracking) ---------- */
 function liveAttrTick(now) {
   if (Live.attrBusy || !AI.attr || !S.attrOn || !Attr.ready || !Live.tk || now - Live.attrT < 0.12) return;
-  const tk = Live.tk, ajobs = pickAttrJobs(tk.active.filter(x => x.confirmed && now - x.firstT > 0.3), 2);
+  const tk = Live.tk, ajobs = pickAttrJobs(tk.active.filter(x => x.confirmed && !x.self && now - x.firstT > 0.3), 2);
   if (!ajobs.length) return;
   Live.attrBusy = true; Live.attrT = now;
   attrReq(ajobs).then(res => { if (tk === Live.tk) applyAttr(res.attr, nowT(), tk); }).catch(e => console.warn('id', e)).finally(() => { dropAttr(ajobs); Live.attrBusy = false; });
@@ -1494,9 +1593,10 @@ function blankFS(L, src, sw, sh) {
   return {L, src, sw, sh, tracks: [], scene: [], counts: {veh: 0, moving: 0, plates: 0, ped: 0, sig: 0, nature: 0, ident: 0, reads: 0}, vis: {veh: 0, moving: 0, plate: 0}, reads: [], last: null, tgt: null, tgtInfo: null, host: null, hostStatus: null,
     t: 0, tt: 0, clock: new Date(), clockText: '', camLine: '', envLine: '', sunLine: '', idLine: '', status: null, frame: 0, blink: true, mask: false, hideText: false, anim: performance.now() / 1000, video: false, idleMsg: '', wall: () => new Date()};
 }
-function disp(tr, box, alpha, isTarget, tt, ob) {
+function disp(tr, box, alpha, isTarget, FS, ob) {
+  const tt = FS.tt;
   return {tr, group: tr.group, num: tr.num, clsName: tr.clsName || 'OBJ', box, alpha, score: tr.score, st: ob ? ob.st : tr.st, range: ob ? ob.rng : tr.m.range, close: ob ? ob.cl : (tr.m.n >= 3 ? tr.m.close : null), light: tr.light, isTarget,
-    plate: tr.plate && tr.plate.text && tr.plate.t != null && tr.plate.t <= tt + 1e-6 ? tr.plate : null, plateRel: tr.plateRel};
+    plate: tr.group === 'veh' ? plateAt(tr, FS) : null, plateRel: tr.plateRel};
 }
 function extrap(tr, now) { const o = tr.last, dt = clamp(now - o.t, 0, 0.35), k = Math.exp(clamp(tr.vs, -1.5, 1.5) * dt), w = o.w * k, h = o.h * k; return {x: o.x + o.w / 2 + tr.vx * dt - w / 2, y: o.y + o.h / 2 + tr.vy * dt - h / 2, w, h}; }
 class OE {
@@ -1513,12 +1613,13 @@ function finishFS(FS, live) {
   const short = Math.min(FS.sw || 0, FS.sh || 0), res = !FS.src ? '--' : short >= 2100 ? '4K' : short >= 1400 ? '1440P' : short >= 1000 ? '1080P' : short >= 700 ? '720P' : `${short}P`;
   let tail = 'REPLAY';
   if (live) { const p = Geo.pos; if (p && Date.now() - p.timestamp < 10000) { tail = `GPS LOCK ±${Math.max(1, Math.round(p.coords.accuracy))} M`; const v = gpsSpeed(); if (v != null && v > 1) tail += ` // ${Math.round(v * 2.237)} MPH`; } else tail = 'NO GPS FIX'; }
-  FS.camLine = `${(S.camLabel || 'IPHONE').toUpperCase()} // ${res}${FS.src ? (live ? Live.fps : '30') : ''} // ${tail}`;
+  const zm = live && Live.zoom > 1.05 ? ` // ${Live.zoom.toFixed(1)}×` : '';
+  FS.camLine = `${(S.camLabel || 'IPHONE').toUpperCase()} // ${res}${FS.src ? (live ? Live.fps : '30') : ''}${zm} // ${tail}`;
   FS.envLine = live && S.autoWx && Wx.line ? Wx.line : (S.envText || '').toUpperCase();
   FS.sunLine = sunLine(d);
   FS.idLine = !S.attrOn ? 'OFF' : AI.attr ? `ON-DEVICE // MAKE+MODEL+COLOR // ${FS.counts.ident ? pad(FS.counts.ident) + ' IDS' : 'READY'}` : AI.attrErr ? 'ID MODEL FAILED' : 'ID MODEL LOADING';
   let mv = 0, vv = 0, vp = 0;
-  for (const x of FS.tracks) if (x.group === 'veh') { vv++; if (x.st && x.st.moving) mv++; if (x.plate) vp++; }
+  for (const x of FS.tracks) if (x.group === 'veh') { vv++; if (x.st && x.st.moving) mv++; if (x.plate && x.plate.locked) vp++; }
   FS.counts.moving = mv; FS.vis = {veh: vv, moving: mv, plate: vp};
   if (FS.host) FS.counts.ident += FS.host.done;
   if (S.mode === 'host') FS.status = FS.host && FS.host.locked ? ['HOST // LOCKED', A] : ['HOST // ID PENDING', WARN];
@@ -1539,7 +1640,7 @@ function pickLast(list, FS) {
 }
 
 /* ---------- LIVE ---------- */
-const Live = {on: false, stream: null, tk: null, ego: new Ego(), scene: new Scene(), busy: false, t0: 0, lastT: null, jobs: [], rec: null, recT0: 0, hostT0: 0, lock: null, auto: null, tgtStart: null, tgtLast: null, fps: '30', det: [], ms: 0, starting: false, drawn: 0, attrT: -1e9, attrBusy: false};
+const Live = {on: false, stream: null, tk: null, ego: new Ego(), scene: new Scene(), busy: false, t0: 0, lastT: null, jobs: [], rec: null, recT0: 0, hostT0: 0, lock: null, auto: null, tgtStart: null, tgtLast: null, fps: '30', det: [], ms: 0, starting: false, drawn: 0, attrT: -1e9, attrBusy: false, zoom: 1};
 const nowT = () => performance.now() / 1000 - Live.t0;
 function liveTarget(now) {
   const tk = Live.tk; let t = null;
@@ -1549,7 +1650,7 @@ function liveTarget(now) {
     if (cur && now - cur.last.t < 1.5) t = cur;
     else {
       let best = null, bs = 0;
-      for (const x of tk.active) { if (x.group !== 'veh' || !x.confirmed || now - x.firstT < 0.8 || now - x.last.t > 0.3) continue; const b = x.last, cen = Math.max(0, 1 - Math.hypot(b.x + b.w / 2 - 0.5, b.y + b.h / 2 - 0.5) * 1.6), sc = b.w * b.h * cen * x.score; if (sc > bs) { bs = sc; best = x; } }
+      for (const x of tk.active) { if (x.group !== 'veh' || !x.confirmed || x.self || now - x.firstT < 0.8 || now - x.last.t > 0.3) continue; const b = x.last, cen = Math.max(0, 1 - Math.hypot(b.x + b.w / 2 - 0.5, b.y + b.h / 2 - 0.5) * 1.6), sc = b.w * b.h * cen * x.score; if (sc > bs) { bs = sc; best = x; } }
       if (best && bs > 0.002) { Live.auto = best.id; t = best; }
     }
   }
@@ -1560,10 +1661,10 @@ function liveFS(now) {
   FS.mask = S.maskLive || (rec && S.maskPlates); FS.hideText = FS.mask; FS.tt = now; FS.t = rec ? now - Live.recT0 : now; FS.frame = Math.round(FS.t * 30); FS.clock = new Date(); FS.blink = (now % 1) < 0.6;
   FS.wall = tt => new Date(Date.now() - (now - tt) * 1000);
   const tg = S.mode === 'target' ? liveTarget(now) : null;
-  for (const tr of tk.active) { if (!tr.confirmed || !layerOn(tr.group)) continue; const age = now - tr.last.t; if (age > 0.75) continue; FS.tracks.push(disp(tr, smoothBox(tr, extrap(tr, now), now), age > 0.4 ? clamp(1 - (age - 0.4) / 0.35, 0, 1) : 1, tr === tg, now, null)); }
+  for (const tr of tk.active) { if (!tr.confirmed || tr.self || !layerOn(tr.group)) continue; const age = now - tr.last.t; if (age > 0.75) continue; FS.tracks.push(disp(tr, smoothBox(tr, extrap(tr, now), now), age > 0.4 ? clamp(1 - (age - 0.4) / 0.35, 0, 1) : 1, tr === tg, FS, null)); }
   sortTracks(FS.tracks);
   const c = FS.counts; c.veh = tk.counts.veh; c.ped = tk.counts.ped; c.sig = tk.counts.sig; c.plates = tk.counts.plates; c.reads = tk.counts.reads; c.nature = Live.scene.count; c.ident = tk.counts.ident;
-  FS.reads = tk.reads.slice(0, 4); FS.last = pickLast(tk.reads, FS);
+  const rl = tk.reads.filter(r => !r.self); FS.reads = rl.slice(0, 4); FS.last = pickLast(rl, FS);
   if (S.mode === 'target') {
     if (tg) { if (!Live.tgtStart) Live.tgtStart = now; Live.tgtLast = tg; }
     const tr = tg || Live.tgtLast; FS.tgt = tg ? FS.tracks.find(x => x.tr === tg) || null : null;
@@ -1581,8 +1682,29 @@ function idleFS() {
   return finishFS(FS, tab === 'live');
 }
 async function pickDeviceId() {
-  if (S.lens !== 'ultra' || !navigator.mediaDevices.enumerateDevices) return null;
-  try { const ds = await navigator.mediaDevices.enumerateDevices(); const u = ds.find(d => d.kind === 'videoinput' && /ultra/i.test(d.label) && !/front/i.test(d.label)); return u ? u.deviceId : null; } catch (e) { return null; }
+  if (S.lens === 'wide' || !navigator.mediaDevices.enumerateDevices) return null;
+  const re = S.lens === 'ultra' ? /ultra/i : /tele/i;
+  try { const ds = await navigator.mediaDevices.enumerateDevices(); const u = ds.find(d => d.kind === 'videoinput' && re.test(d.label) && !/front/i.test(d.label)); return u ? u.deviceId : null; } catch (e) { return null; }
+}
+const camSize = () => S.camRes === '1080' ? {width: {ideal: 1920}, height: {ideal: 1080}, frameRate: {ideal: 30}} : {width: {ideal: 3840}, height: {ideal: 2160}, frameRate: {ideal: 30}};
+// Zoom buttons, when the camera supports zoom (on iPhone this can switch to the telephoto lens).
+function setupZoom(vt) {
+  const box = $('#zooms'); box.innerHTML = ''; Live.zoom = 1;
+  let caps = {}; try { caps = vt && vt.getCapabilities ? vt.getCapabilities() : {}; } catch (e) {}
+  const z = caps.zoom; if (!z || !(z.max > 1)) { box.hidden = true; return; }
+  const cur = (vt.getSettings && vt.getSettings().zoom) || z.min || 1;
+  const levels = [1, 2, 3, 5, 10].filter(v => v >= (z.min || 1) - 1e-6 && v <= z.max + 1e-6);
+  if (levels.length < 2) { box.hidden = true; return; }
+  Live.zoom = cur / (z.min || 1);
+  for (const v of levels) {
+    const b = document.createElement('button'); b.className = 'zb'; b.textContent = (v % 1 ? v.toFixed(1) : v) + '×'; b.setAttribute('aria-pressed', String(Math.abs(v - cur) < 0.05));
+    b.addEventListener('click', async () => {
+      try { await vt.applyConstraints({advanced: [{zoom: v}]}); Live.zoom = v / (z.min || 1); box.querySelectorAll('.zb').forEach(x => x.setAttribute('aria-pressed', String(x === b))); Live.ego.reset(); }
+      catch (e) { toast('This camera would not zoom.'); }
+    });
+    box.appendChild(b);
+  }
+  box.hidden = false;
 }
 async function startCamera() {
   if (Live.on || Live.starting) return;
@@ -1590,17 +1712,20 @@ async function startCamera() {
   Live.starting = true; $('#camBtn').disabled = true;
   try {
     const dev = await pickDeviceId();
-    const vc = Object.assign(dev ? {deviceId: {exact: dev}} : {facingMode: {ideal: 'environment'}}, {width: {ideal: 1920}, height: {ideal: 1080}, frameRate: {ideal: 30}});
+    if (S.lens !== 'wide' && !dev) { /* labels show up after the first permission grant; retried below */ }
+    const vc = Object.assign(dev ? {deviceId: {exact: dev}} : {facingMode: {ideal: 'environment'}}, camSize());
     let stream;
     try { stream = await navigator.mediaDevices.getUserMedia({video: vc, audio: true}); }
     catch (e) { if (e && e.name === 'NotAllowedError') throw e; stream = await navigator.mediaDevices.getUserMedia({video: vc, audio: false}); }
     Live.stream = stream; cam.srcObject = stream; cam.muted = true;
     await cam.play().catch(() => {});
-    if (S.lens === 'ultra' && !dev) {
+    if (S.lens !== 'wide' && !dev) {
       const again = await pickDeviceId();
-      if (again) { stream.getTracks().forEach(t => t.stop()); Live.stream = stream = await navigator.mediaDevices.getUserMedia({video: Object.assign({deviceId: {exact: again}}, {width: {ideal: 1920}, height: {ideal: 1080}, frameRate: {ideal: 30}}), audio: true}).catch(() => navigator.mediaDevices.getUserMedia({video: {deviceId: {exact: again}}, audio: false})); cam.srcObject = stream; await cam.play().catch(() => {}); }
+      if (again) { stream.getTracks().forEach(t => t.stop()); Live.stream = stream = await navigator.mediaDevices.getUserMedia({video: Object.assign({deviceId: {exact: again}}, camSize()), audio: true}).catch(() => navigator.mediaDevices.getUserMedia({video: {deviceId: {exact: again}}, audio: false})); cam.srcObject = stream; await cam.play().catch(() => {}); }
+      else if (S.lens === 'tele') toast('No telephoto lens found on this iPhone. Using the main camera.');
     }
     const vt = stream.getVideoTracks()[0], st = vt && vt.getSettings ? vt.getSettings() : {};
+    setupZoom(vt);
     Live.fps = String(Math.round(st.frameRate || 30));
     Live.on = true; Live.t0 = performance.now() / 1000; Live.lastT = null; Live.jobs = []; Live.hostT0 = 0; Live.lock = null; Live.auto = null; Live.tgtStart = null; Live.tgtLast = null;
     Live.tk = new Tracker({live: true, history: false, keep: tr => tr === Live.tgtLast}); Live.ego.reset(); Live.scene = new Scene(); Live.attrT = -1e9; Live.attrBusy = false;
@@ -1616,7 +1741,7 @@ async function startCamera() {
 function stopCamera() {
   if (Live.rec) stopRec();
   Live.on = false; if (Live.stream) Live.stream.getTracks().forEach(t => t.stop()); Live.stream = null; cam.srcObject = null;
-  stopGeo(); wake(false); $('#camBtn').textContent = 'Start camera'; uiAI(); draw(idleFS());
+  stopGeo(); wake(false); $('#camBtn').textContent = 'Start camera'; $('#zooms').hidden = true; Live.zoom = 1; uiAI(); draw(idleFS());
 }
 function liveLoop() {
   if (!Live.on) return;
@@ -1644,7 +1769,7 @@ async function liveDetect(t) {
     if (!Live.on || tk !== Live.tk) return;
     tk.update(t, res.dets, ego, C); applyPlates(tk, res.plates, t); postFrame(tk, C, t, true);
     if (S.showScene) Live.scene.step(C.small, C.gw, C.gh, new Date());
-    Live.jobs = plateJobs(tk, C, t, 1, true); Live.lastT = t;
+    Live.jobs = plateJobs(tk, C, t, 2, true); Live.lastT = t;
     const dt = performance.now() - t0; Live.det.push(performance.now()); while (Live.det.length > 12) Live.det.shift(); Live.ms = Live.ms ? Live.ms * 0.8 + dt * 0.2 : dt;
     if (!Live.rec && Live.det.length > 2) { const span = (Live.det[Live.det.length - 1] - Live.det[0]) / 1000; $('#liveStat').textContent = `AI ${((Live.det.length - 1) / span).toFixed(1)} fps · ${Math.round(Live.ms)} ms${AI.plates ? '' : ' · plates loading'}${S.attrOn && !AI.attr ? ' · ID loading' : ''}`; }
   } catch (e) { console.warn(e); }
@@ -1700,7 +1825,7 @@ function videoFS(t) {
   if (S.mode === 'host') { FS.host = hostState(t, Vid.dur); FS.hostStatus = 'PARKED // 0 MPH'; }
   if (A0) {
     const tg = new Set(S.mode === 'target' ? A0.target : []);
-    for (const tr of A0.tracks) { if (t < tr.firstT - 0.08 || t > tr.lastT + 0.25 || !layerOn(tr.group)) continue; const ib = interp(tr, t); if (ib) FS.tracks.push(disp(tr, ib.box, ib.alpha, tg.has(tr), t, ib.ob)); }
+    for (const tr of A0.tracks) { if (tr.self || t < tr.firstT - 0.08 || t > tr.lastT + 0.25 || !layerOn(tr.group)) continue; const ib = interp(tr, t); if (ib) FS.tracks.push(disp(tr, ib.box, ib.alpha, tg.has(tr), FS, ib.ob)); }
     sortTracks(FS.tracks);
     const n = ub(A0.readT, t), reads = A0.reads.slice(Math.max(0, n - 12), n).reverse();
     FS.reads = reads.slice(0, 4); FS.last = pickLast(reads, FS);
@@ -1740,7 +1865,7 @@ function smoothObs(tr) {
   o.forEach((ob, i) => { ob.x = out[i].x; ob.y = out[i].y; ob.w = out[i].w; ob.h = out[i].h; });
 }
 function finalize(tk, scene) {
-  const tracks = tk.all.filter(t => t.confirmed && t.obs.length);
+  const tracks = tk.all.filter(t => t.confirmed && !t.self && t.obs.length);
   for (const t of tracks) { t.firstT = t.obs[0].t; t.lastT = t.obs[t.obs.length - 1].t; smoothObs(t); }
   const reads = tracks.filter(t => t.readT != null).sort((a, b) => a.readT - b.readT), T = g => tracks.filter(t => t.group === g).map(t => t.confT).sort((a, b) => a - b);
   return {tracks, reads, scene, target: autoTarget(tracks), conf: {veh: T('veh'), ped: T('ped'), sig: T('sig')}, plateT: tracks.filter(t => t.plate && t.plate.t != null).map(t => t.plate.t).sort((a, b) => a - b), readT: reads.map(r => r.readT), idT: []};
@@ -1754,13 +1879,22 @@ async function identifyPass(A0) {
     if (AI.attr && Attr.ready) {
       const list = A0.tracks.filter(needsAttr), t0 = performance.now(); let done = 0;
       busy(`Identifying 0 / ${list.length}`, 0);
-      while (!Vid.cancel) {
-        const jobs = pickAttrJobs(list, 6); if (!jobs.length) break;
-        try { const res = await attrReq(jobs); applyAttr(res.attr, idTime); } finally { dropAttr(jobs); }
-        done = list.filter(tr => tr.attrQ && !(tr.aq && tr.aq.length)).length;
-        const left = (performance.now() - t0) / 1000 / Math.max(1, done) * (list.length - done);
-        busy(`Identifying ${done} / ${list.length} · ${fmtMS(left)} left`, done / Math.max(1, list.length));
-      }
+      // the detection worker is idle now: give it the ID model too and split the work across both
+      const ws = [AI.w2];
+      if (list.length > 8 && AI.w) { AI.w.postMessage({type: 'loadAttr', ver: VER}); for (let i = 0; i < 120 && !AI.attrMain && !Vid.cancel; i++) await sleep(100); if (AI.attrMain) ws.push(AI.w); }
+      const lane = async w => {
+        while (!Vid.cancel) {
+          const jobs = pickAttrJobs(list, 4); if (!jobs.length) break;
+          try { const res = await attrReq(jobs, w); applyAttr(res.attr, idTime); } catch (e) { console.warn('id', e); } finally { dropAttr(jobs); }
+          done = list.filter(tr => tr.attrQ && !(tr.aq && tr.aq.length) && !tr.attrBusy).length;
+          const left = (performance.now() - t0) / 1000 / Math.max(1, done) * (list.length - done);
+          busy(`Identifying ${done} / ${list.length} · ${fmtMS(left)} left`, done / Math.max(1, list.length));
+        }
+      };
+      await Promise.all(ws.map(lane));
+      // tracks that turned out to be our own mirror or dashboard leave the reads
+      A0.reads = A0.reads.filter(r => !r.self); A0.readT = A0.reads.map(r => r.readT);
+      if (AI.attrMain) AI.w.postMessage({type: 'dropAttr'});
       Vid.attrMs = performance.now() - t0;
     }
   }
@@ -1798,7 +1932,7 @@ async function analyze() {
       const res = await detectReq(C.img, C.lb, jobs);
       tk.update(t, res.dets, e, C); applyPlates(tk, res.plates, t); postFrame(tk, C, t, false);
       scene.step(C.small, C.gw, C.gh, new Date(Vid.clipStart.getTime() + t * 1000)); sceneTL.push({t, tags: scene.tags(), count: scene.count});
-      jobs = plateJobs(tk, C, t, 2, false); lastT = t;
+      jobs = plateJobs(tk, C, t, 3, false); lastT = t;
       const el = (performance.now() - t0) / 1000, left = el / (i + 1) * (N - i - 1);
       busy(`Scanning ${Math.round((i + 1) / N * 100)}% · ${tk.counts.veh} vehicles · ${tk.counts.plates} plates · ${fmtMS(left)} left`, (i + 1) / N);
       if (i % 2 === 0) draw(scanFS(tk, t, scene));
@@ -1817,10 +1951,10 @@ async function analyze() {
 function scanFS(tk, t, scene) {
   const FS = blankFS(layoutFor(Vid.sw, Vid.sh), vid, Vid.sw, Vid.sh); FS.tt = t; FS.t = t; FS.frame = Math.round(t * 30);
   const base = Vid.clipStart.getTime(); FS.clock = new Date(base + t * 1000); FS.wall = tt => new Date(base + tt * 1000); FS.mask = S.maskLive; FS.hideText = FS.mask;
-  for (const tr of tk.active) if (tr.confirmed && tr.last.t === t && layerOn(tr.group)) FS.tracks.push(disp(tr, tr.last, 1, false, t, null));
+  for (const tr of tk.active) if (tr.confirmed && !tr.self && tr.last.t === t && layerOn(tr.group)) FS.tracks.push(disp(tr, tr.last, 1, false, FS, null));
   sortTracks(FS.tracks);
   const c = FS.counts; c.veh = tk.counts.veh; c.ped = tk.counts.ped; c.sig = tk.counts.sig; c.plates = tk.counts.plates; c.reads = tk.counts.reads; c.nature = scene.count;
-  FS.reads = tk.reads.slice(0, 4); FS.last = pickLast(tk.reads, FS); FS.scene = S.showScene ? scene.tags() : [];
+  const rl = tk.reads.filter(r => !r.self); FS.reads = rl.slice(0, 4); FS.last = pickLast(rl, FS); FS.scene = S.showScene ? scene.tags() : [];
   if (S.mode === 'host') FS.host = hostState(t, Vid.dur); if (S.mode === 'target') FS.tgtInfo = {acquired: false};
   return finishFS(FS, false);
 }
@@ -1929,7 +2063,7 @@ function bindSettings() {
       if (k === 'quality') setQuality(); if (k === 'accent') applyAccent();
       if (k === 'autoWx') { if (S.autoWx && Live.on) startGeo(); if (!S.autoWx) stopGeo(); }
       if (k === 'hostChecks' && Live.on) Live.hostT0 = nowT();
-      if (k === 'lens' && Live.on) { stopCamera(); startCamera(); }
+      if ((k === 'lens' || k === 'camRes') && Live.on) { stopCamera(); startCamera(); }
       if (k === 'attrOn' && S.attrOn && AI.plates) startAttrWorker();
       refresh();
     });
