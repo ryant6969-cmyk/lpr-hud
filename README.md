@@ -8,7 +8,7 @@ Tip: tap Share, then **Add to Home Screen** to run it full screen like an app. O
 
 ## What it does
 
-- Finds cars, trucks, buses, motorcycles, people, bikes, traffic lights and stop signs, and tracks each one with a unit number.
+- Finds cars, trucks, buses, motorcycles, people, bikes, traffic lights and stop signs, and tracks each one with a unit number. A car keeps its number, ID and plate when it's hidden for a moment behind a pole or another car, and a plate it already read brings back the same unit number.
 - Identifies what it sees, on the phone and for free:
   - Cars: brand and model (for example MERCEDES-BENZ GLE, HONDA CIVIC, DODGE DURANGO), paint color and body style. When it's only sure of the brand it shows that, like "WHITE ACURA SEDAN".
   - People: man or woman, hair color (or hat, hood, bald) and top color.
@@ -16,10 +16,10 @@ Tip: tap Share, then **Add to Home Screen** to run it full screen like an app. O
 - Labels what each one is doing:
   - Vehicles show as PARKED, STOPPED or MOVING, with a direction and an estimated speed.
   - People show as STANDING, WALKING or RUNNING.
-  - It accounts for your own camera moving, so parked cars don't show as moving while you pan or drive.
+  - It accounts for your own camera moving, so parked cars don't show as moving while you pan, walk or drive. Each car is compared with the ground and background right around it, and it only counts as moving when it keeps going the same way for over half a second.
 - Saves the sharpest frame of each car for the read cards, skipping frames that are blurred by motion.
-- Reads license plates from the full-resolution camera image (4K when the phone allows), combining many frames per car and using New York plate rules (3 letters, 4 numbers) to fix mix-ups like 6/G and 5/S. A plate locks in only once it's sure; until then it shows the characters it has, with blocks for the rest. Saved videos mask plates by default, since you'd be posting other people's plates. You can turn that off in Settings.
-- Zoom buttons (1×, 2×, 3×, 5× when the camera allows) and a Telephoto lens option in Settings. Zooming in on a car is the best way to get clean plate reads.
+- Reads license plates from the full-resolution camera image (4K when the phone allows), combining many frames per car and using New York plate rules (3 letters, 4 numbers) to fix mix-ups like 6/G and 5/S. It picks the plate that belongs to each car (not the one on the car in front of it), skips dealer plate inserts, and never locks a read with a character missing. A plate locks in only once it's sure; until then it shows the characters it has, with blocks for the rest. Saved videos mask plates by default, since you'd be posting other people's plates. You can turn that off in Settings.
+- Zoom buttons (0.5×, 1×, 2×, 3×, 5× when the camera allows) and a Telephoto lens option in Settings. Zooming in on a car is the best way to get clean plate reads.
 - Adds sky and grass tags, traffic-light color, a header with time, sun position, GPS and live weather, a "recent reads" strip and a frame counter.
 - Has three overlay modes:
   - **Scan:** reads every car and shows the latest identified car and plate.

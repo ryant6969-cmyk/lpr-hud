@@ -369,8 +369,16 @@ async function runPlate(j) {
   }
   const out = await pdS.run({[pdS.inputNames[0]]: new OR.Tensor('float32', t, [1, 3, S, S])});
   const o = out[pdS.outputNames[0]], D = o.data, rows = o.dims[0], cols = o.dims[1] || 7;
-  let best = null;
-  for (let i = 0; i < rows; i++) { const sc = D[i * cols + 6]; if (sc > 0.3 && (!best || sc > best.s)) best = {x1: D[i * cols + 1], y1: D[i * cols + 2], x2: D[i * cols + 3], y2: D[i * cols + 4], s: sc}; }
+  // Several plate-like boxes can be in one car crop (the car in front, a dealer frame): take the one where this car's plate sits.
+  const cb = j.car || {x: 0, y: 0, w: 1, h: 1};
+  let best = null, bv = 0;
+  for (let i = 0; i < rows; i++) {
+    const sc = D[i * cols + 6]; if (!(sc > 0.3)) continue;
+    const c = {x1: D[i * cols + 1], y1: D[i * cols + 2], x2: D[i * cols + 3], y2: D[i * cols + 4], s: sc};
+    const u = (((c.x1 + c.x2) / 2 - dx) / r / j.w - cb.x) / cb.w, v = (((c.y1 + c.y2) / 2 - dy) / r / j.h - cb.y) / cb.h;
+    let pr = 1; if (u < 0.06 || u > 0.94) pr *= 0.25; else if (u < 0.18 || u > 0.82) pr *= 0.7; if (v < 0.3) pr *= 0.3; else if (v < 0.45) pr *= 0.7;
+    if (sc * pr > bv) { bv = sc * pr; best = c; }
+  }
   if (!best) return {jid: j.jid, found: false};
   const x1 = clamp((best.x1 - dx) / r, 0, j.w - 1), y1 = clamp((best.y1 - dy) / r, 0, j.h - 1), x2 = clamp((best.x2 - dx) / r, 1, j.w), y2 = clamp((best.y2 - dy) / r, 1, j.h);
   const box = {x: x1 / j.w, y: y1 / j.h, w: (x2 - x1) / j.w, h: (y2 - y1) / j.h};
@@ -379,8 +387,8 @@ async function runPlate(j) {
   const PX = box.x * HW, PY = box.y * HH, PW = box.w * HW, PH = box.h * HH;
   if (PW < 16 || PH < 6) return {jid: j.jid, found: true, box, pw: PW, det: best.s};
   const r2 = await ocrS.run({[ocrS.inputNames[0]]: new OR.Tensor('uint8', resample(hi, HW, HH, PX, PY, PW, PH, 128, 64), [1, 64, 128, 3])});
-  const T = r2.plate || r2[ocrS.outputNames[0]];
-  return {jid: j.jid, found: true, box, pw: PW, det: best.s, probs: new Float32Array(T.data), slots: T.dims[1] || 10};
+  const T = r2.plate || r2[ocrS.outputNames[0]], RG = r2.region, unk = RG && RG.data.length === 66 ? RG.data[65] : 0; // region 65 = "not a plate I know"
+  return {jid: j.jid, found: true, box, pw: PW, det: best.s, probs: new Float32Array(T.data), slots: T.dims[1] || 10, unk};
 }
 async function runAttr(jobs, norm) {
   const N = jobs.length, P = 224 * 224, x = new Float32Array(N * 3 * P), M = norm ? norm.mean : CM, SD = norm ? norm.std : CSD;
@@ -522,7 +530,8 @@ function idOn(tr, FS) { if (!FS || !FS.video) return true; const t0 = tr.idT != 
 function vehName(tr, FS) { const a = tr.at; if (!a || !idOn(tr, FS)) return ''; if (a.model) return `${a.make} ${a.model}`.trim(); return ''; }
 function vehMake(tr, FS) { const a = tr.at; return a && idOn(tr, FS) && a.make ? a.make : ''; }
 function vehColor(tr, FS) { if (!idOn(tr, FS)) return ''; return (tr.at && tr.at.color) || tr.color || ''; }
-function vehBody(tr, FS) { const base = tr.clsName || 'VEHICLE'; if (!idOn(tr, FS)) return base; return (tr.at && tr.at.body) || base; }
+// Until the ID model has looked, the detector's class is all we know: say VEHICLE rather than guess CAR or PICKUP for an SUV.
+function vehBody(tr, FS) { const base = tr.clsName === 'BUS' || tr.clsName === 'MOTORCYCLE' ? tr.clsName : 'VEHICLE'; if (!idOn(tr, FS)) return base; return (tr.at && tr.at.body) || base; }
 function vehTitle(tr, FS) { const n = vehName(tr, FS); if (n) return n; const mk = vehMake(tr, FS); return [vehColor(tr, FS), mk, vehBody(tr, FS)].filter(Boolean).join(' '); }
 function pedInfo(tr, FS) { const a = (idOn(tr, FS) && tr.at) || {}; return {gender: a.gender || '', hair: a.hair || '', top: a.top || ''}; }
 const idConf = (tr, FS) => idOn(tr, FS) && tr.at && tr.at.mmP ? tr.at.mmP : 0;
@@ -617,7 +626,8 @@ function drawLabelFor(d, r, FS, placed, B) {
     const big = r.w > 70 * U, name = vehName(tr, FS), body = vehBody(tr, FS), color = vehColor(tr, FS), make = vehMake(tr, FS);
     if (!big) { lines.push({t: `VEH ${pad(d.num)}`, sz: 9, col: INK, w: 700}); }
     else {
-      lines.push({t: `VEH ${pad(d.num)}  ${name || (make ? make + ' ' + body : body)}`, sz: 10, col: INK, w: 700});
+      const known = idOn(tr, FS) && tr.at && tr.at.body;
+      lines.push({t: `VEH ${pad(d.num)}  ${name || (make ? make + ' ' + body : known ? body : '')}`.trim(), sz: 10, col: INK, w: 700});
       const s = stText(d.st), parts = [color, name ? body : '', s ? s[0] : ''].filter(Boolean);
       if (parts.length) lines.push({t: parts.join(' · '), sz: 9, col: s && d.st.moving ? INK : DIM});
       if (d.plate) lines.push(FS.hideText ? {mask: true, sz: 9} : d.plate.locked ? {t: `PLATE ${d.plate.text}  ${d.plate.conf.toFixed(2)}`, sz: 9, col: WARN, w: 700} : {t: `PLATE ${d.plate.text}  READING`, sz: 9, col: 'rgba(255,176,32,0.72)', w: 700});
@@ -781,7 +791,8 @@ function scanCard(FS, R, wide) {
   const named = tr ? vehName(tr, FS) : '', name = tr ? vehTitle(tr, FS) : 'SCANNING';
   let ny = G.fy - 2 * U;
   T(clip(name, Math.floor((G.fr - G.fx) / (8.6 * U))), G.fx, ny, 14, tr ? INK : DIM, 700);
-  const sub = !tr ? '' : named ? [vehColor(tr, FS), vehBody(tr, FS)].filter(Boolean).join(' · ') : idOn(tr, FS) && tr.at ? `MODEL // ${UNRES}` : S.attrOn ? 'IDENTIFYING' : '';
+  const far = tr && !FS.video && tr.idVBox && !tr.at && (tr.idPx.w < 64 || tr.idVBox.w < 0.035);
+  const sub = !tr ? '' : named ? [vehColor(tr, FS), vehBody(tr, FS)].filter(Boolean).join(' · ') : idOn(tr, FS) && tr.at ? `MODEL // ${UNRES}` : S.attrOn ? (far ? 'TOO FAR TO IDENTIFY' : 'IDENTIFYING') : '';
   ny += 15 * U; T(clip(sub || ' ', Math.floor((G.fr - G.fx) / (5.8 * U))), G.fx, ny, 9.5, named ? IDC : DIM, named ? 700 : 400);
   const pl = tr ? plateAt(tr, FS) : null;
   const py = ny + 26 * U, pw = Math.min(180 * U, G.fr - G.fx), ph = 26 * U;
@@ -793,7 +804,8 @@ function scanCard(FS, R, wide) {
   if (pl) T(pl.locked ? `CONF ${pl.conf.toFixed(2)}` : 'READING', G.fx + pw + 10 * U, py - 2 * U, 9, WARN, 700);
   const row = rows({fx: G.fx, fy: py + 24 * U, fr: G.fr}, 15);
   row('STATUS', tr ? trStatus(tr, FS) : '--');
-  row('READ AT', tr ? hhmmss(FS.wall(pl ? pl.t : tr.readT)) : '--:--:--');
+  const rt = pl && pl.t != null ? pl.t : tr ? tr.readT : null;
+  row('READ AT', rt != null ? hhmmss(FS.wall(rt)) : '--:--:--');
   row('UNIT ID', tr ? `VEH ${pad(tr.num)}` : '--');
 }
 function hostCard(FS, R) {
@@ -952,8 +964,9 @@ function ensureAI() {
 function detectReq(img, lb, jobs) {
   return new Promise((res, rej) => {
     const id = ++AI.seq; AI.cb.set(id, {res, rej});
-    const msg = {type: 'detect', id, jobs: jobs.map(j => ({jid: j.jid, data: j.data, w: j.w, h: j.h})), attr: []};
-    const tr = jobs.map(j => j.data.buffer);
+    // the full-resolution crop (hi) is what the plate reader reads: send it along
+    const msg = {type: 'detect', id, jobs: jobs.map(j => ({jid: j.jid, data: j.data, w: j.w, h: j.h, hi: j.hi, hw: j.hw, hh: j.hh, car: j.car})), attr: []};
+    const tr = []; for (const j of jobs) { tr.push(j.data.buffer); if (j.hi) tr.push(j.hi.buffer); }
     if (img) { msg.img = {data: img.data, w: img.width, h: img.height}; msg.lb = lb; tr.push(img.data.buffer); }
     AI.w.postMessage(msg, tr);
   });
@@ -999,23 +1012,31 @@ function coarse(Aa, B, w, h, x0, y0, n, R) {
   return best > 0.92 * second ? null : [bx, by];
 }
 function refine(Aa, B, w, h, x0, y0, n, ex, ey, R) {
-  const ma = bstat(Aa, w, x0, y0, n)[0]; let best = 1e18, bx = ex, by = ey;
-  for (let dy = ey - R; dy <= ey + R; dy++) for (let dx = ex - R; dx <= ex + R; dx++) { const X0 = x0 + dx, Y0 = y0 + dy; if (X0 < 0 || Y0 < 0 || X0 + n > w || Y0 + n > h) continue; const c = zsad(Aa, B, w, x0, y0, X0, Y0, n, ma); if (c < best) { best = c; bx = dx; by = dy; } }
-  return best < 1e18 ? [bx, by] : null;
+  const ma = bstat(Aa, w, x0, y0, n)[0], S = 2 * R + 1, cs = new Float64Array(S * S).fill(1e18); let best = 1e18, bx = ex, by = ey;
+  for (let dy = ey - R; dy <= ey + R; dy++) for (let dx = ex - R; dx <= ex + R; dx++) { const X0 = x0 + dx, Y0 = y0 + dy; if (X0 < 0 || Y0 < 0 || X0 + n > w || Y0 + n > h) continue; const c = zsad(Aa, B, w, x0, y0, X0, Y0, n, ma); cs[(dy - ey + R) * S + dx - ex + R] = c; if (c < best) { best = c; bx = dx; by = dy; } }
+  if (best >= 1e18) return null;
+  // sub-pixel: a parabola through the best match and its neighbours
+  const ix = bx - ex + R, iy = by - ey + R, at = (x, y) => x >= 0 && y >= 0 && x < S && y < S ? cs[y * S + x] : 1e18;
+  const sub = (l, c0, r) => { if (l >= 1e18 || r >= 1e18) return 0; const d = l - 2 * c0 + r; return d > 1e-9 ? clamp((l - r) / (2 * d), -0.5, 0.5) : 0; };
+  return [bx + sub(at(ix - 1, iy), best, at(ix + 1, iy)), by + sub(at(ix, iy - 1), best, at(ix, iy + 1))];
 }
+// Camera motion between two frames as a similarity: zoom/forward (a), roll (b) and shift (tx, ty), fitted robustly to the background.
 function fitSim(pts, w, h, dt) {
-  let use = pts, a = 0, tx = 0, ty = 0;
+  let use = pts, a = 0, b = 0, tx = 0, ty = 0;
   for (let it = 0; it < 3; it++) {
-    let n = 0, Sqq = 0, Sqx = 0, Sqy = 0, Sfq = 0, Sfx = 0, Sfy = 0;
-    for (const p of use) { const qx = p[0] - w / 2, qy = p[1] - h / 2; n++; Sqq += qx * qx + qy * qy; Sqx += qx; Sqy += qy; Sfq += p[2] * qx + p[3] * qy; Sfx += p[2]; Sfy += p[3]; }
-    const den = Sqq - (Sqx * Sqx + Sqy * Sqy) / n; a = den > 1e-6 ? (Sfq - (Sqx * Sfx + Sqy * Sfy) / n) / den : 0; tx = (Sfx - a * Sqx) / n; ty = (Sfy - a * Sqy) / n;
-    const res = use.map(p => Math.hypot(p[2] - (a * (p[0] - w / 2) + tx), p[3] - (a * (p[1] - h / 2) + ty)));
+    let n = 0, mx = 0, my = 0, mu = 0, mv = 0;
+    for (const p of use) { mx += p[0] - w / 2; my += p[1] - h / 2; mu += p[2]; mv += p[3]; n++; }
+    mx /= n; my /= n; mu /= n; mv /= n;
+    let S2 = 0, Sa = 0, Sb = 0;
+    for (const p of use) { const qx = p[0] - w / 2 - mx, qy = p[1] - h / 2 - my, u = p[2] - mu, v = p[3] - mv; S2 += qx * qx + qy * qy; Sa += u * qx + v * qy; Sb += v * qx - u * qy; }
+    a = S2 > 1e-6 ? Sa / S2 : 0; b = S2 > 1e-6 ? Sb / S2 : 0; tx = mu - (a * mx - b * my); ty = mv - (b * mx + a * my);
+    const res = use.map(p => { const qx = p[0] - w / 2, qy = p[1] - h / 2; return Math.hypot(p[2] - (a * qx - b * qy + tx), p[3] - (b * qx + a * qy + ty)); });
     const thr = Math.max(1.5, 2.5 * median(res)), nu = use.filter((p, i) => res[i] <= thr);
     if (nu.length === use.length || nu.length < 8) break; use = nu;
   }
   let fwd = a / dt > 0.05 && use.length >= 10, Fx = 0.5, Fy = 0.5;
   if (fwd) { Fx = 0.5 - (tx / a) / w; Fy = 0.5 - (ty / a) / h; if (Fx < -0.25 || Fx > 1.25 || Fy < -0.25 || Fy > 1.25) fwd = false; }
-  return {ok: true, a, tx: tx / w, ty: ty / h, fwd, Fx, Fy, n: use.length};
+  return {ok: true, a, b, asp: w / h, tx: tx / w, ty: ty / h, fwd, Fx, Fy, n: use.length};
 }
 class Ego {
   constructor() { this.p = null; this.ph = null; this.w = 0; this.h = 0; }
@@ -1034,7 +1055,8 @@ class Ego {
     }
     this.p = g; this.ph = gh2;
     const pts = bg.length >= 12 ? bg : bg.concat(fg);
-    return pts.length < 8 ? {ok: false} : fitSim(pts, w, h, dt);
+    if (pts.length < 8) return {ok: false};
+    const r = fitSim(pts, w, h, dt); r.pts = bg; r.gw = w; r.gh = h; return r;
   }
 }
 
@@ -1091,64 +1113,147 @@ const HREAL = {person: 1.7, bicycle: 1.6, car: 1.55, motorcycle: 1.4, bus: 3.1, 
 const CLSNAME = {car: 'CAR', truck: 'PICKUP', bus: 'BUS', motorcycle: 'MOTORCYCLE', person: 'PED', bicycle: 'CYC', light: 'SIG', stop: 'SIGN'};
 const MIN_NEW = {veh: 0.35, ped: 0.42, sig: 0.33, sign: 0.45, bike: 0.4};
 const majorOf = tr => { let b = null, bs = -1; for (const k in tr.cls) if (tr.cls[k] > bs) { bs = tr.cls[k]; b = k; } return b; };
+// How the background right around a box moved between two frames (median of the block matches in a ring around it).
+// That background is at about the same distance as the object, so walking, swaying or driving moves it the same way
+// a parked car moves; only a car that really moves differs from it.
+function localFlow(ego, b) {
+  const P = ego && ego.pts; if (!P || P.length < 4) return null;
+  const gw = ego.gw, gh = ego.gh, mx = Math.max(b.w * 0.6, 26 / gw), my = Math.max(b.h * 0.5, 26 / gh);
+  const x0 = b.x - mx, x1 = b.x + b.w + mx, y0 = b.y - my, y1 = b.y + b.h + my, fx = [], fy = [];
+  for (const p of P) {
+    const nx = p[0] / gw, ny = p[1] / gh; if (nx < x0 || nx > x1 || ny < y0 || ny > y1) continue;
+    if (nx > b.x && nx < b.x + b.w && ny > b.y && ny < b.y + b.h) continue;
+    fx.push(p[2] / gw); fy.push(p[3] / gh);
+  }
+  return fx.length < 4 ? null : {fx: median(fx), fy: median(fy), n: fx.length};
+}
+// Where a box goes when the camera moves (similarity: zoom, roll and shift, in frame-normalized units).
+function moveBox(B, ego) {
+  const cx = B.x + B.w / 2, cy = B.y + B.h / 2, qx = cx - 0.5, qy = cy - 0.5, b = ego.b || 0, as = ego.asp || 1, k = 1 + ego.a;
+  const nx = cx + ego.a * qx - b * qy / as + ego.tx, ny = cy + b * qx * as + ego.a * qy + ego.ty, w = B.w * k, h = B.h * k;
+  return {x: nx - w / 2, y: ny - h / 2, w, h};
+}
+// Average color of the middle of a box (from the small frame), to tell a returning car from a different one.
+function boxSig(C, b) {
+  if (!C || !C.small) return null;
+  const gw = C.gw, gh = C.gh, d = C.small, x0 = Math.max(0, Math.floor((b.x + b.w * 0.2) * gw)), x1 = Math.min(gw, Math.ceil((b.x + b.w * 0.8) * gw)), y0 = Math.max(0, Math.floor((b.y + b.h * 0.3) * gh)), y1 = Math.min(gh, Math.ceil((b.y + b.h * 0.8) * gh));
+  if (x1 - x0 < 2 || y1 - y0 < 2) return null;
+  let r = 0, g = 0, bl = 0, n = 0;
+  for (let y = y0; y < y1; y++) for (let x = x0; x < x1; x++) { const i = (y * gw + x) * 4; r += d[i]; g += d[i + 1]; bl += d[i + 2]; n++; }
+  return n ? [r / n, g / n, bl / n] : null;
+}
 class Tracker {
   constructor(o) {
     this.o = o; this.active = []; this.all = []; this.prevT = null; this.seq = 0; this.V = null; this.vs = []; this.reads = [];
     this.num = {veh: 100 + rnd(700), ped: 100 + rnd(700), sig: rnd(60), sign: rnd(40), bike: rnd(60)};
     this.counts = {veh: 0, ped: 0, sig: 0, sign: 0, bike: 0, plates: 0, reads: 0, ident: 0};
-    this.stats = {frames: 0, ego: 0, fwd: 0, motion: 0, cut: 0};
+    this.stats = {frames: 0, ego: 0, fwd: 0, motion: 0, cut: 0}; this.lost = []; this.camV = null; this.V = null; this.Vn = null; this.vn = [];
   }
   drop(tr) { if (this.o.history) return; freeCanvas(tr, 'idc'); if (!this.reads.includes(tr) && !(this.o.keep && this.o.keep(tr))) freeCanvas(tr, 'thumb'); }
   predict(tr, t, ego, prevT) {
-    const L = tr.last, dt = t - L.t; let cx = L.x + L.w / 2, cy = L.y + L.h / 2, w = L.w, h = L.h;
-    if (ego && ego.ok && L.t === prevT) { cx += ego.a * (cx - 0.5) + ego.tx + tr.rvx * dt; cy += ego.a * (cy - 0.5) + ego.ty + tr.rvy * dt; w *= 1 + ego.a; h *= 1 + ego.a; }
-    else { const d = Math.min(dt, 0.5), k = Math.exp(clamp(tr.vs, -1.5, 1.5) * d); cx += tr.vx * d; cy += tr.vy * d; w *= k; h *= k; }
+    const L = tr.last, dt = t - L.t;
+    if (ego && ego.ok) {
+      // follow the camera from the last box, or (while the track is missing) from where it was predicted last frame
+      const B = L.t === prevT ? L : tr.pbox && tr.pboxT === prevT ? tr.pbox : null;
+      if (B) { const p = moveBox(B, ego), d = t - prevT; p.x += tr.rvx * d; p.y += tr.rvy * d; return p; }
+    }
+    let cx = L.x + L.w / 2, cy = L.y + L.h / 2, w = L.w, h = L.h;
+    const d = Math.min(dt, 0.5), k = Math.exp(clamp(tr.vs, -1.5, 1.5) * d); cx += tr.vx * d; cy += tr.vy * d; w *= k; h *= k;
     return {x: cx - w / 2, y: cy - h / 2, w, h};
   }
   update(t, dets, ego, C) {
     const prevT = this.prevT, P = this.active.map(tr => this.predict(tr, t, ego, prevT)), pairs = [];
+    this.camV = C.gpsV != null ? C.gpsV : null; this.vs = []; this.vn = [];
     dets = dets.filter(d => GROUP[d.c]).map(d => { const x = clamp(d.x, 0, 1), y = clamp(d.y, 0, 1); return {c: d.c, s: d.s, x, y, w: clamp(d.x + d.w, 0, 1) - x, h: clamp(d.y + d.h, 0, 1) - y}; }).filter(d => d.w > 0.003 && d.h > 0.003);
+    // how much of each box another box covers: a car half behind another one changes size without moving
+    const solid = d => { const g = GROUP[d.c]; return g === 'veh' || g === 'ped' || g === 'bike'; };
+    for (const d of dets) if (solid(d)) d.sig = boxSig(C, d);
+    const sigD = (a, b) => a && b ? Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]) : 0; // average-color difference (0-441)
+    for (const d of dets) { let o = 0; if (solid(d)) for (const e of dets) { if (e === d || !solid(e)) continue; const ix = Math.min(d.x + d.w, e.x + e.w) - Math.max(d.x, e.x), iy = Math.min(d.y + d.h, e.y + e.h) - Math.max(d.y, e.y); if (ix > 0 && iy > 0) o = Math.max(o, ix * iy / (d.w * d.h)); } d.occ = o; }
+    const near = (p, d) => { const dx = (d.x + d.w / 2 - p.x - p.w / 2) * C.sw, dy = (d.y + d.h / 2 - p.y - p.h / 2) * C.sh, size = Math.max(p.w * C.sw, p.h * C.sh, d.w * C.sw, d.h * C.sh); return {iou: IoU(p, d), dist: Math.hypot(dx, dy) / size, sr: (d.w * d.h) / Math.max(1e-9, p.w * p.h)}; };
     for (let i = 0; i < this.active.length; i++) {
       const tr = this.active[i], p = P[i];
       for (let j = 0; j < dets.length; j++) {
         const d = dets[j]; if (GROUP[d.c] !== tr.group) continue;
-        const iou = IoU(p, d), dx = (d.x + d.w / 2 - p.x - p.w / 2) * C.sw, dy = (d.y + d.h / 2 - p.y - p.h / 2) * C.sh;
-        const size = Math.max(p.w * C.sw, p.h * C.sh, d.w * C.sw, d.h * C.sh), dist = Math.hypot(dx, dy) / size, sr = (d.w * d.h) / Math.max(1e-9, p.w * p.h);
-        if (sr < 0.35 || sr > 2.8 || (iou < 0.08 && dist > 0.65)) continue;
+        const {iou, dist, sr} = near(p, d);
+        if (sr < 0.35 || sr > 2.8 || (iou < 0.08 && dist > 0.65) || sigD(tr.sig, d.sig) > 120) continue;
         pairs.push([iou + Math.max(0, 0.7 - dist) * 0.6, i, j]);
       }
     }
     pairs.sort((a, b) => b[0] - a[0]);
     const uT = new Set(), uD = new Set();
-    this.vs = [];
-    for (const [, i, j] of pairs) { if (uT.has(i) || uD.has(j)) continue; uT.add(i); uD.add(j); this.observe(this.active[i], t, dets[j], ego, prevT, C); }
-    const maxAge = this.o.live ? 0.9 : 0.7;
+    for (const [, i, j] of pairs) { if (uT.has(i) || uD.has(j)) continue; uT.add(i); uD.add(j); this.observe(this.active[i], t, dets[j], ego, prevT, C, false); }
+    // second chance with looser limits: the box changed shape (half behind a car, a pole, a door) or jumped
+    const pairs2 = [];
+    for (let i = 0; i < this.active.length; i++) {
+      if (uT.has(i)) continue; const tr = this.active[i], p = P[i];
+      for (let j = 0; j < dets.length; j++) {
+        if (uD.has(j)) continue; const d = dets[j]; if (GROUP[d.c] !== tr.group) continue;
+        const {iou, dist, sr} = near(p, d);
+        if (sr < 0.25 || sr > 4 || (iou < 0.1 && dist > 0.8) || sigD(tr.sig, d.sig) > 90) continue;
+        pairs2.push([iou + Math.max(0, 0.8 - dist) * 0.4, i, j]);
+      }
+    }
+    pairs2.sort((a, b) => b[0] - a[0]);
+    for (const [, i, j] of pairs2) { if (uT.has(i) || uD.has(j)) continue; uT.add(i); uD.add(j); this.observe(this.active[i], t, dets[j], ego, prevT, C, true); }
+    const maxAge = this.o.live ? 0.9 : 0.7, wait = this.o.live ? 3.5 : 3;
     this.stats.frames++; if (ego && ego.ok) { this.stats.ego++; if (ego.fwd) this.stats.fwd++; }
-    this.active = this.active.filter((tr, i) => { const keep = uT.has(i) || t - tr.last.t <= maxAge; if (!keep) this.drop(tr); return keep; });
-    for (let j = 0; j < dets.length; j++) { if (uD.has(j)) continue; const d = dets[j], g = GROUP[d.c]; if (d.s >= MIN_NEW[g]) this.spawn(t, d, g); }
+    // a track that missed keeps following the camera; after maxAge it waits a few seconds in case the object shows up again
+    this.active = this.active.filter((tr, i) => {
+      if (uT.has(i)) { tr.pbox = null; return true; }
+      tr.pbox = P[i]; tr.pboxT = t;
+      if (t - tr.last.t <= maxAge) return true;
+      if (tr.confirmed && tr.group !== 'sig' && tr.group !== 'sign') this.lost.push(tr); else this.drop(tr);
+      return false;
+    });
+    this.lost = this.lost.filter(tr => {
+      if (t - tr.last.t > maxAge + wait) { this.drop(tr); return false; }
+      if (tr.pboxT !== t) { if (ego && ego.ok && tr.pbox) tr.pbox = moveBox(tr.pbox, ego); tr.pboxT = t; }
+      return true;
+    });
+    for (let j = 0; j < dets.length; j++) { if (uD.has(j)) continue; const d = dets[j], g = GROUP[d.c]; if (this.revive(t, d, g, ego, prevT, C, near)) continue; if (d.s >= MIN_NEW[g]) this.spawn(t, d, g); }
     if (this.vs.length >= 2) { const m = median(this.vs); this.V = this.V == null ? m : this.V * 0.7 + m * 0.3; }
     this.prevT = t;
   }
+  // A new box where a lost track was predicted to be, about the same size and color: the same object coming back.
+  revive(t, d, g, ego, prevT, C, near) {
+    if (d.s < 0.25 || !this.lost.length) return false;
+    const sg = d.sig || boxSig(C, d); let best = null, bs = -1e9;
+    for (const tr of this.lost) {
+      if (tr.group !== g) continue;
+      const p = tr.pbox || tr.last, gap = t - tr.last.t, {iou, dist, sr} = near(p, d);
+      if (sr < 0.33 || sr > 3) continue;
+      const lim = gap < 1.5 ? 0.6 : 0.4; if (iou < 0.2 && dist > lim) continue;
+      if (sg && tr.sig && Math.hypot(sg[0] - tr.sig[0], sg[1] - tr.sig[1], sg[2] - tr.sig[2]) > 90) continue;
+      const sc = iou + (lim - dist) - gap * 0.05; if (sc > bs) { bs = sc; best = tr; }
+    }
+    if (!best) return false;
+    this.lost.splice(this.lost.indexOf(best), 1); best.pbox = null; if (best.m.win) best.m.win.length = 0; best.revived = (best.revived || 0) + 1;
+    this.active.push(best); this.observe(best, t, d, ego, prevT, C, true); this.stats.revived = (this.stats.revived || 0) + 1;
+    return true;
+  }
   spawn(t, d, g) {
-    const ob = {t, x: d.x, y: d.y, w: d.w, h: d.h, s: d.s, st: null, rng: null, cl: null};
+    const ob = {t, x: d.x, y: d.y, w: d.w, h: d.h, s: d.s, st: null, rng: null, cl: null, occ: d.occ || 0};
     const tr = {id: ++this.seq, group: g, cls: {[d.c]: d.s}, clsName: CLSNAME[d.c], score: d.s, obs: [ob], last: ob, hits: 1, confirmed: false, num: 0, firstT: t, confT: null,
-      vx: 0, vy: 0, vs: 0, rvx: 0, rvy: 0, m: {lat: 0, vy: 0, lon: 0, lonOk: false, close: 0, n: 0, moving: false, flip: 0, movedAt: -1e9, range: null}, st: null,
-      plate: null, plateRel: null, plateTry: -1e9, thumb: null, thumbArea: 0, color: null, light: null, lv: {}, readT: null,
+      vx: 0, vy: 0, vs: 0, rvx: 0, rvy: 0, m: {lat: 0, vy: 0, lon: 0, close: 0, n: 0, moving: false, flip: 0, movedAt: -1e9, range: null, win: []}, st: null,
+      plate: null, plateRel: null, plateTry: -1e9, thumb: null, thumbArea: 0, color: null, light: null, lv: {}, readT: null, pbox: null, pboxT: null, sig: null,
       best: null, ae: null, aw: 0, aeF: null, aeH: null, aeT: null, attrQ: 0, attrRuns: 0, attrBusy: false, aq: null, at: null, idT: null, oe: null};
     if (d.s > 0.7) this.confirm(tr, t);
     this.active.push(tr); if (this.o.history) this.all.push(tr);
     return tr;
   }
   confirm(tr, t) { tr.confirmed = true; tr.confT = t; tr.num = ++this.num[tr.group]; this.counts[tr.group]++; }
-  observe(tr, t, d, ego, prevT, C) {
-    const L = tr.last, dt = t - L.t, ob = {t, x: d.x, y: d.y, w: d.w, h: d.h, s: d.s, st: null, rng: null, cl: null};
+  observe(tr, t, d, ego, prevT, C, loose) {
+    const L = tr.last, dt = t - L.t, ob = {t, x: d.x, y: d.y, w: d.w, h: d.h, s: d.s, st: null, rng: null, cl: null, occ: d.occ || 0};
     tr.cls[d.c] = (tr.cls[d.c] || 0) + d.s; tr.clsName = CLSNAME[majorOf(tr)]; tr.score = tr.score * 0.6 + d.s * 0.4;
-    if (dt > 0) {
+    const sg = d.sig || boxSig(C, d); if (sg) tr.sig = tr.sig ? tr.sig.map((v, k) => v * 0.7 + sg[k] * 0.3) : sg;
+    // a loose match (a jump, a box that changed shape) says nothing about how the object moved
+    if (dt > 0 && !loose) {
       const a = 1 - Math.exp(-dt / 0.25);
       tr.vx += ((d.x + d.w / 2 - L.x - L.w / 2) / dt - tr.vx) * a; tr.vy += ((d.y + d.h / 2 - L.y - L.h / 2) / dt - tr.vy) * a; tr.vs += (Math.log((d.w * d.h) / (L.w * L.h)) / 2 / dt - tr.vs) * a;
       if (ego && ego.ok && L.t === prevT) {
         this.motion(tr, L, ob, ego, dt, C);
-        const em = (Math.hypot(ego.tx, ego.ty) + Math.abs(ego.a)) / dt, bm = (Math.hypot(d.x + d.w / 2 - L.x - L.w / 2, d.y + d.h / 2 - L.y - L.h / 2) + Math.abs(Math.log(d.h / L.h)) * 0.5) / dt;
+        const em = (Math.hypot(ego.tx, ego.ty) + Math.abs(ego.a) + Math.abs(ego.b || 0)) / dt, bm = (Math.hypot(d.x + d.w / 2 - L.x - L.w / 2, d.y + d.h / 2 - L.y - L.h / 2) + Math.abs(Math.log(d.h / L.h)) * 0.5) / dt;
         const edge = d.x < 0.06 || d.x + d.w > 0.94 || d.y + d.h > 0.97; // mirrors and dashboards hug the frame edges; a car ahead does not
         if (em > 0.1) tr.selfT = edge && bm < em * 0.15 ? (tr.selfT || 0) + dt : Math.max(0, (tr.selfT || 0) - dt);
         if (tr.group === 'veh' && tr.selfT > 0.9) tr.self = true;
@@ -1162,61 +1267,76 @@ class Tracker {
   motion(tr, A0, B, ego, dt, C) {
     const W = C.sw, H = C.sh, maj = majorOf(tr), hR = HREAL[maj] || 1.55;
     const cut = o => o.x < 0.008 || o.y < 0.008 || o.x + o.w > 0.992 || o.y + o.h > 0.992;
-    const c0x = (A0.x + A0.w / 2) * W, c0y = (A0.y + A0.h / 2) * H, c1x = (B.x + B.w / 2) * W, c1y = (B.y + B.h / 2) * H, hm = (A0.h + B.h) / 2 * H;
+    const c0x = (A0.x + A0.w / 2) * W, c0y = (A0.y + A0.h / 2) * H, c1x = (B.x + B.w / 2) * W, c1y = (B.y + B.h / 2) * H, hm = (A0.h + B.h) / 2 * H, bw = (A0.w + B.w) / 2 * W;
     const Z = C.f * hR / Math.max(hm, 1); tr.m.range = Z;
     if (hm < 14 || cut(A0) || cut(B)) { this.stats.cut++; return; }
     this.stats.motion++;
-    const k = B.h / A0.h;
-    let px, py, lon = null, close;
-    if (ego.fwd) {
-      const Fx = ego.Fx * W, Fy = ego.Fy * H; px = Fx + k * (c0x - Fx); py = Fy + k * (c0y - Fy);
-      close = Math.log(k) / dt * Z;
-      const V = C.gpsV != null ? C.gpsV : this.V; if (V != null) lon = V - close;
-      if (tr.group === 'veh' && Math.abs(c0x / W - ego.Fx) > 0.18 && Z > 3 && Z < 45) this.vs.push(close);
-    } else {
-      px = c0x + ego.a * (c0x - W / 2) + ego.tx * W; py = c0y + ego.a * (c0y - H / 2) + ego.ty * H;
-      close = Math.log(k / (1 + ego.a)) / dt * Z; lon = close;
-    }
-    if (hm < 50) lon = null; // too small to measure distance change
+    const k = B.h / A0.h, kw = B.w / A0.w, ea = ego.a, eb = ego.b || 0, qx = c0x - W / 2, qy = c0y - H / 2;
+    // Where a parked object would be now. Driving forward: it slides out from the vanishing point as it grows.
+    // Otherwise (walking, panning, a shaky hand): it moves like the background right around it, which is at about the same distance.
+    let px, py; const lf = ego.fwd ? null : localFlow(ego, A0);
+    if (ego.fwd) { const Fx = ego.Fx * W, Fy = ego.Fy * H; px = Fx + k * (c0x - Fx) - eb * qy; py = Fy + k * (c0y - Fy) + eb * qx; }
+    else if (lf) { px = c0x + lf.fx * W; py = c0y + lf.fy * H; this.stats.local = (this.stats.local || 0) + 1; }
+    else { px = c0x + ea * qx - eb * qy + ego.tx * W; py = c0y + eb * qx + ea * qy + ego.ty * H; }
+    const close = Math.log(k) / dt * Z; // how fast it gets closer to the camera, m/s
+    // Box size gives distance only when the whole object is in view with nothing in front of it.
+    const sizeOk = hm >= 50 && Math.abs(Math.log(k / kw)) < 0.05 + 0.1 * dt && (A0.occ || 0) < 0.08 && (B.occ || 0) < 0.08;
+    if (sizeOk && tr.group === 'veh' && Z > 3 && Z < 45 && (!ego.fwd || Math.abs(c0x / W - ego.Fx) > 0.18)) this.vs.push(close);
     const rx = (c1x - px) / hm * hR / dt, ry = (c1y - py) / hm * hR / dt * 0.5, m = tr.m;
+    (m.win || (m.win = [])).push({t: B.t, dt, rx, ry, gx: (c1x - px) / Math.max(bw, 1), gy: (c1y - py) / Math.max(hm, 1), cl: sizeOk ? close : null, gs: sizeOk ? Math.log(k) : 0, Z, fwd: !!ego.fwd});
+    while (m.win.length > 3 && B.t - m.win[0].t > 1.5) m.win.shift();
     const a = 1 - Math.exp(-dt / (tr.group === 'ped' ? 0.7 : 0.5)), al = 1 - Math.exp(-dt / 0.9);
-    m.lat += (rx - m.lat) * a; m.vy += (ry - m.vy) * a;
-    if (lon != null) { m.lon += (lon - m.lon) * al; m.lonOk = true; m.lonT = B.t; } else m.lon *= 1 - al;
     m.close += (close - m.close) * al; m.n++;
     tr.rvx += ((c1x - px) / W / dt - tr.rvx) * a; tr.rvy += ((c1y - py) / H / dt - tr.rvy) * a;
     this.classify(tr, ego.fwd, B.t);
   }
+  // Moving or not, from the last ~1.5 s: the motion has to be fast, keep one direction, and actually shift the object
+  // by a good part of its own size (box jitter, a shaky hand and changing occlusion go back and forth; a driving car does not).
   classify(tr, fwd, t) {
-    const m = tr.m; if (m.n < 4) { tr.st = null; return; }
-    const lonFresh = m.lonOk && t - (m.lonT == null ? -9 : m.lonT) < 0.6;
-    const g = tr.group, dz = g === 'ped' ? 0.6 : 2.2, l0 = lonFresh ? m.lon : 0, lon = Math.sign(l0) * Math.max(0, Math.abs(l0) - dz), spd = Math.hypot(m.lat, lon, m.vy);
+    const m = tr.m, W = m.win; if (m.n < 3 || !W || W.length < 3) { tr.st = null; return; }
+    const g = tr.group, Vg = this.camV, Vm = this.V || 0;
+    let sdt = 0, sx = 0, sy = 0, sa = 0, GX = 0, GY = 0, ldt = 0, ls = 0, la = 0, GS = 0, nl = 0;
+    for (const e of W) {
+      sdt += e.dt; sx += e.rx * e.dt; sy += e.ry * e.dt; sa += Math.hypot(e.rx, e.ry) * e.dt; GX += e.gx; GY += e.gy;
+      if (e.cl != null) {
+        // How fast the camera closes in on the scene. Filming straight ahead: GPS speed (else what the parked cars say).
+        // Otherwise the phone may point sideways, so use how fast the parked cars around get closer (their median), capped by GPS.
+        const V = e.fwd ? (Vg != null ? Vg : clamp(Vm, 0, 45)) : clamp(Vm, 0, Vg != null ? Vg + 0.5 : 2.5), rel = e.cl - V;
+        ldt += e.dt; ls += rel * e.dt; la += Math.abs(rel) * e.dt; GS += e.gs - V * e.dt / e.Z; nl++;
+      }
+    }
+    const lat = sx / sdt, vy = sy / sdt, side = Math.hypot(lat, vy);
+    const sideOk = side / (sa / sdt + 0.3) >= 0.6 && Math.hypot(GX, GY * 0.5) >= 0.3;
+    let rel = 0, lonOk = false;
+    if (nl >= 3 && ldt >= 0.45) { const c = ls / ldt; if (Math.abs(c) / (la / ldt + 0.3) >= 0.6 && Math.abs(GS) >= 0.1) { rel = c; lonOk = true; } }
+    const dz = g === 'ped' ? 0.6 : 2.2, lonEff = lonOk ? Math.sign(rel) * Math.max(0, Math.abs(rel) - dz) : 0, sideEff = sideOk ? side : 0;
+    const spd = Math.hypot(sideEff, lonEff);
     const on = g === 'ped' ? 0.8 : g === 'bike' ? 1.6 : 2.4, off = g === 'ped' ? 0.45 : g === 'bike' ? 0.9 : 1.4;
-    const want = m.moving ? spd > off : spd > on;
-    if (want !== m.moving) { if (++m.flip >= 3) { m.moving = want; m.flip = 0; } } else m.flip = 0;
+    const span = t - W[0].t + W[0].dt, want = m.moving ? spd > off : spd > on && span >= 0.6;
+    if (want !== m.moving) { if (++m.flip >= 2) { m.moving = want; m.flip = 0; } } else m.flip = 0;
     if (m.moving) m.movedAt = t;
+    m.lat = sideOk ? lat : 0; m.vy = sideOk ? vy : 0; m.lon = lonOk ? rel : 0;
     let dir = '';
-    if (m.moving) { if (Math.abs(m.lat) >= Math.abs(lon) * 0.8) dir = m.lat > 0 ? '→' : '←'; else if (fwd) dir = lon > 0 ? 'AHEAD' : 'ONCOMING'; else dir = lon > 0 ? 'TOWARD' : 'AWAY'; }
+    if (m.moving) { if (Math.abs(m.lat) >= Math.abs(lonEff) * 0.8) dir = m.lat > 0 ? '→' : '←'; else if (fwd) dir = lonEff < 0 ? 'AHEAD' : 'ONCOMING'; else dir = lonEff > 0 ? 'TOWARD' : 'AWAY'; }
     let label;
     if (g === 'ped') label = m.moving ? (spd > 2.6 ? 'RUNNING' : 'WALKING') : 'STANDING';
     else if (g === 'bike') label = m.moving ? 'RIDING' : 'STOPPED';
     else label = m.moving ? 'MOVING' : t - m.movedAt < 12 ? 'STOPPED' : 'PARKED';
-    // Shown speed has no deadband, and only appears when the along-the-road part was measured (or the motion is sideways).
     let mph = null;
-    if (m.moving && (lonFresh || Math.abs(m.lat) >= Math.abs(l0) * 0.8)) {
-      const raw = Math.hypot(m.lat, l0, m.vy); m.sp = m.sp == null ? raw : m.sp + (raw - m.sp) * 0.15;
-      const v = Math.round(m.sp * 2.237); if (v >= 1 && v <= 95) mph = v;
-    } else if (!m.moving) m.sp = null;
+    if (m.moving) { const raw = Math.hypot(m.lat, m.vy, m.lon); m.sp = m.sp == null ? raw : m.sp + (raw - m.sp) * 0.25; const v = Math.round(m.sp * 2.237); if (v >= 1 && v <= 95) mph = v; }
+    else m.sp = null;
     tr.st = {label, dir, mph, moving: m.moving};
   }
 }
 
 /* ---------- best (sharpest) frame per track ---------- */
 function freeCanvas(tr, k) { const c = tr[k]; if (c) { c.width = 0; c.height = 0; tr[k] = null; } }
-function colorName(d) {
-  const counts = {}; let n = 0;
+// Quick paint color from pixels, judged against how bright the scene is (white paint on a gray day is not silver).
+function colorName(d, scene) {
+  const counts = {}, sc = Math.max(0.3, scene || 0.85); let n = 0;
   for (let i = 0; i < d.length; i += 8) {
-    const [H, Sa, V] = hsv(d[i], d[i + 1], d[i + 2]); let c;
-    if (V < 0.2) c = 'BLACK'; else if (Sa < 0.13) c = V > 0.78 ? 'WHITE' : V > 0.52 ? 'SILVER' : 'GRAY'; else if (Sa < 0.25 && V < 0.45) c = 'GRAY';
+    const [H, Sa, V] = hsv(d[i], d[i + 1], d[i + 2]), nb = V / sc; let c;
+    if (nb < 0.3) c = 'BLACK'; else if (Sa < 0.13) c = nb > 0.855 ? 'WHITE' : nb > 0.655 ? 'SILVER' : nb > 0.385 ? 'GRAY' : 'BLACK'; else if (Sa < 0.25 && V < 0.45) c = 'GRAY';
     else if (H < 14 || H >= 340) c = V < 0.45 ? 'MAROON' : 'RED'; else if (H < 40) c = V < 0.5 ? 'BROWN' : 'ORANGE'; else if (H < 68) c = V < 0.5 ? 'OLIVE' : 'YELLOW'; else if (H < 165) c = 'GREEN'; else if (H < 255) c = 'BLUE'; else c = 'PURPLE';
     counts[c] = (counts[c] || 0) + 1; n++;
   }
@@ -1251,7 +1371,7 @@ function captureBest(tr, C, q) {
     // body-panel band: below the windows, above the wheels
     const x0 = Math.floor(tr.idBox.x + tr.idBox.w * 0.12), x1 = Math.ceil(tr.idBox.x + tr.idBox.w * 0.88), y0 = Math.floor(tr.idBox.y + tr.idBox.h * 0.36), y1 = Math.ceil(tr.idBox.y + tr.idBox.h * 0.74);
     if (x1 - x0 > 3 && y1 - y0 > 3) {
-      const d = ig.getImageData(x0, y0, x1 - x0, y1 - y0).data; tr.color = colorName(d);
+      const d = ig.getImageData(x0, y0, x1 - x0, y1 - y0).data; tr.color = colorName(d, C.l90);
       // paint statistics: brightness, how much of the panel is clearly colored, and which hue
       const Ls = [], hb = new Float32Array(24); let sS = 0, n = 0, ns = 0;
       for (let i = 0; i < d.length; i += 8) {
@@ -1296,7 +1416,7 @@ function postFrame(tk, C, t, live) {
     if (tr.group === 'veh') {
       if (tr.readT == null && tr.thumb && b.w * C.sw >= Math.max(48, C.sw * 0.06)) {
         tr.readT = t; tk.reads.unshift(tr); tk.counts.reads++;
-        if (tk.reads.length > 12) { const gone = tk.reads.splice(12); if (!tk.o.history) for (const g of gone) if (!tk.active.includes(g)) { freeCanvas(g, 'thumb'); freeCanvas(g, 'idc'); } }
+        if (tk.reads.length > 12) { const gone = tk.reads.splice(12); if (!tk.o.history) for (const g of gone) if (!tk.active.includes(g) && !tk.lost.includes(g)) { freeCanvas(g, 'thumb'); freeCanvas(g, 'idc'); } }
       }
     }
     else if (tr.group === 'sig' && (!tr.lightT || t - tr.lightT > 0.4)) { lightState(tr, C); tr.lightT = t; }
@@ -1312,7 +1432,8 @@ const cvHi = mk(), XHi = cvHi.getContext('2d', {willReadFrequently: true});
 function plateJobs(tk, C, t, max, live) {
   if (!AI.plates) return [];
   const gap = live ? 0.16 : 0.1;
-  const out = [], cands = tk.active.filter(tr => tr.group === 'veh' && tr.confirmed && !tr.self && tr.last.t === t && tr.last.w * C.sw >= 70 && t - tr.plateTry > gap && !(tr.plate && tr.plate.n >= 12 && tr.plate.conf > 0.97));
+  const out = [], seen = tk.active.filter(tr => tr.group === 'veh' && tr.confirmed && !tr.self && tr.last.t === t);
+  const cands = seen.filter(tr => tr.last.w * C.sw >= 70 && t - tr.plateTry > gap && !(tr.plate && tr.plate.n >= 12 && tr.plate.conf > 0.97));
   // cars with a plate in progress first, then the biggest
   cands.sort((a, b) => ((b.pread ? 1 : 0) - (a.pread ? 1 : 0)) || (b.last.w * b.last.h - a.last.w * a.last.h));
   for (const tr of cands.slice(0, max)) {
@@ -1323,8 +1444,10 @@ function plateJobs(tk, C, t, max, live) {
     cv.crop.width = ow; cv.crop.height = oh; X.crop.imageSmoothingQuality = 'high'; X.crop.drawImage(C.cropSrc, sx, sy, pw, ph, 0, 0, ow, oh);
     const kh = Math.min(1, 1100 / Math.max(pw, ph)), hw = Math.max(16, Math.round(pw * kh)), hh = Math.max(16, Math.round(ph * kh));
     cvHi.width = hw; cvHi.height = hh; XHi.imageSmoothingQuality = 'high'; XHi.drawImage(C.cropSrc, sx, sy, pw, ph, 0, 0, hw, hh);
-    const id = ++jid; jobMeta.set(id, {tr, region, vbox: {x: b.x, y: b.y, w: b.w, h: b.h}, scale: kh});
-    out.push({jid: id, data: X.crop.getImageData(0, 0, ow, oh).data, w: ow, h: oh, hi: XHi.getImageData(0, 0, hw, hh).data, hw, hh}); tr.plateTry = t;
+    const others = seen.filter(o => o !== tr).map(o => ({x: o.last.x, y: o.last.y, w: o.last.w, h: o.last.h}));
+    const id = ++jid; jobMeta.set(id, {tr, region, vbox: {x: b.x, y: b.y, w: b.w, h: b.h}, scale: kh, others});
+    const car = {x: (b.x - region.x) / region.w, y: (b.y - region.y) / region.h, w: b.w / region.w, h: b.h / region.h};
+    out.push({jid: id, data: X.crop.getImageData(0, 0, ow, oh).data, w: ow, h: oh, hi: XHi.getImageData(0, 0, hw, hh).data, hw, hh, car}); tr.plateTry = t;
   }
   return out;
 }
@@ -1346,8 +1469,10 @@ function decodePlate(Q, S, L, tmpl) {
 function fusePlate(tr) {
   const R = tr.preads; if (!R || !R.length) return null;
   const wl = {}; for (const r of R) wl[r.L] = (wl[r.L] || 0) + r.w;
-  let L = 0, bw = 0; for (const k in wl) if (wl[k] > bw) { bw = wl[k]; L = +k; }
+  let L = 0, bw = 0, tot = 0; for (const k in wl) { tot += wl[k]; if (wl[k] > bw) { bw = wl[k]; L = +k; } }
   if (L < 4 || L > 8) return null;
+  // a plate read with a character missing (cut off, half hidden) is shorter: never lock while longer reads carry real weight
+  const sure = bw >= 0.6 * tot && (wl[L + 1] || 0) < 0.25 * tot;
   const use = R.filter(r => r.L === L), S = use[0].S;
   if (!use.some(r => /[0-9]/.test(r.text || ''))) return null;
   let W = 0, W2 = 0; for (const r of use) { W += r.w; W2 += r.w * r.w; }
@@ -1358,7 +1483,7 @@ function fusePlate(tr) {
   let best = decodePlate(Q, S, L, null);
   if (L === 7) { const ny = decodePlate(Q, S, L, 'LLLDDDD'); if (ny.lp >= best.lp - 3) best = ny; }
   const conf = Math.exp(best.lp / (L + (L < S ? 1 : 0)));
-  return {text: best.text, ps: best.ps, conf, n: use.length, neff, ny: best.tmpl === 'LLLDDDD'};
+  return {text: best.text, ps: best.ps, conf, n: use.length, neff, ny: best.tmpl === 'LLLDDDD', sure};
 }
 const plateFmt = (text, ny) => ny && text.length === 7 ? text.slice(0, 3) + '-' + text.slice(3) : text;
 // What the HUD shows while a plate is still being read: sure characters, the rest as blocks.
@@ -1369,32 +1494,55 @@ function applyPlates(tk, plates, t) {
     const tr = m.tr, vb = m.vbox, px = m.region.x + p.box.x * m.region.w, py = m.region.y + p.box.y * m.region.h;
     const rel = {x: (px - vb.x) / vb.w, y: (py - vb.y) / vb.h, w: p.box.w * m.region.w / vb.w, h: p.box.h * m.region.h / vb.h};
     if (rel.x < -0.1 || rel.y < -0.1 || rel.x + rel.w > 1.1 || rel.y + rel.h > 1.1) continue;
+    const rcx = rel.x + rel.w / 2, rcy = rel.y + rel.h / 2; if (rcx < 0.04 || rcx > 0.96 || rcy < 0.25) continue;
+    // the plate is on another car that is closer to the camera (in front of this one): not this car's plate
+    const qx = px + p.box.w * m.region.w / 2, qy = py + p.box.h * m.region.h / 2;
+    if (m.others && m.others.some(o => qx > o.x && qx < o.x + o.w && qy > o.y && qy < o.y + o.h && o.y + o.h > vb.y + vb.h + 0.01)) continue;
     tr.plateRel = tr.plateRel ? {x: lerp(tr.plateRel.x, rel.x, 0.4), y: lerp(tr.plateRel.y, rel.y, 0.4), w: lerp(tr.plateRel.w, rel.w, 0.4), h: lerp(tr.plateRel.h, rel.h, 0.4)} : rel;
     if (!p.probs) continue;
     const S = p.slots || 10, rd = readOf(p.probs, S);
-    if (rd.L < 4 || rd.conf < 0.3) continue; // the reader abstained or saw a blur
+    if (rd.L < 4 || rd.conf < 0.3 || (p.unk || 0) > 0.6) continue; // the reader abstained, saw a blur, or this is a dealer frame / sign
     const srcW = p.pw / (m.scale || 1), w = rd.conf * rd.conf * Math.min(1.5, srcW / 60) * (p.det || 0.5);
     (tr.preads || (tr.preads = [])).push({P: p.probs, S, L: rd.L, w, t, text: rd.text});
     if (tr.preads.length > 24) { tr.preads.sort((a, b) => b.w - a.w); tr.preads.length = 20; }
     const f = fusePlate(tr); if (!f) continue;
     tr.pread = {disp: plateMasked(f), conf: f.conf, t};
     (tr.phist || (tr.phist = [])).push({t, disp: tr.pread.disp, conf: f.conf, locked: false});
-    const locked = (f.conf >= 0.8 && f.neff >= 1.8) || f.conf >= 0.93;
+    const locked = f.sure && ((f.conf >= 0.8 && f.neff >= 1.8) || f.conf >= 0.93);
     if (locked) {
       const P = tr.plate || (tr.plate = {t: null});
       P.text = plateFmt(f.text, f.ny); P.conf = f.conf; P.n = f.n;
-      if (P.t == null) { P.t = t; tk.counts.plates++; }
+      if (P.t == null) { P.t = t; if (!plateTwin(tk, tr, P.text)) tk.counts.plates++; }
       tr.phist[tr.phist.length - 1] = {t, disp: P.text, conf: f.conf, locked: true};
     }
   }
 }
+// The same plate already read on a car that left the picture: it is that car again (walked around it, it drove back into view).
+// Live only: take over its unit number and what the ID model learned about it.
+function plateTwin(tk, tr, text) {
+  if (tk.o.history) return false;
+  const mem = tk.plateMem || (tk.plateMem = new Map());
+  let tw = tk.lost.find(o => o !== tr && o.plate && o.plate.t != null && o.plate.text === text);
+  if (!tw) { const o = mem.get(text); if (o && o !== tr && !tk.active.includes(o)) tw = o; }
+  mem.delete(text); mem.set(text, tr); if (mem.size > 60) mem.delete(mem.keys().next().value);
+  if (!tw) return false;
+  const li = tk.lost.indexOf(tw); if (li >= 0) tk.lost.splice(li, 1);
+  tr.num = tw.num; tk.counts.veh = Math.max(0, tk.counts.veh - 1); tr.plate.t = tw.plate.t;
+  if (tw.ae) { if (!tr.ae) tr.ae = new Float32Array(tw.ae); else for (let k = 0; k < tr.ae.length; k++) tr.ae[k] += tw.ae[k]; tr.attrRuns += tw.attrRuns; }
+  if (!tr.at && tw.at) tr.at = tw.at; if (tw.idT != null) tr.idT = tr.idT == null ? tw.idT : Math.min(tr.idT, tw.idT);
+  if (tw.readT != null) tr.readT = tr.readT == null ? tw.readT : Math.min(tr.readT, tw.readT);
+  if (tr.ae && Attr.ready) resolveVeh(tr);
+  const i = tk.reads.indexOf(tw); if (i >= 0) { if (tk.reads.includes(tr)) tk.reads.splice(i, 1); else tk.reads[i] = tr; }
+  tk.drop(tw);
+  return true;
+}
 // Plate state at time tt: a locked read, a partial read in progress, or nothing.
 function plateAt(tr, FS) {
-  if (!FS.video) { if (tr.plate && tr.plate.t != null) return {text: tr.plate.text, conf: tr.plate.conf, locked: true}; return tr.pread && FS.tt - tr.pread.t < 1.5 ? {text: tr.pread.disp, conf: tr.pread.conf, locked: false} : null; }
+  if (!FS.video) { if (tr.plate && tr.plate.t != null) return {text: tr.plate.text, conf: Math.min(0.99, tr.plate.conf), locked: true, t: tr.plate.t}; return tr.pread && FS.tt - tr.pread.t < 1.5 ? {text: tr.pread.disp, conf: tr.pread.conf, locked: false, t: tr.pread.t} : null; }
   const h = tr.phist; if (!h || !h.length || h[0].t > FS.tt + 1e-6) return null;
-  if (tr.plate && tr.plate.t != null && tr.plate.t <= FS.tt + 1e-6) return {text: tr.plate.text, conf: tr.plate.conf, locked: true};
+  if (tr.plate && tr.plate.t != null && tr.plate.t <= FS.tt + 1e-6) return {text: tr.plate.text, conf: Math.min(0.99, tr.plate.conf), locked: true, t: tr.plate.t};
   let lo = 0, hi = h.length - 1; while (lo < hi) { const mid = (lo + hi + 1) >> 1; if (h[mid].t <= FS.tt + 1e-6) lo = mid; else hi = mid - 1; }
-  return {text: h[lo].disp, conf: h[lo].conf, locked: false};
+  return {text: h[lo].disp, conf: h[lo].conf, locked: false, t: h[lo].t};
 }
 
 /* ---------- on-device identity (TinyCLIP zero-shot) ---------- */
@@ -1438,9 +1586,14 @@ function resolveVeh(tr) {
     if (sj >= 0.85 || (sj >= 0.6 && edge)) { tr.self = true; return; }
   }
   const maj = majorOf(tr), ok = BODY_OK[maj];
-  // body type: CLIP likelihoods times how common each body style is on US roads
-  const BL = Attr.G.body.labels, pb = probs('body', e, ok ? l => ok.includes(l) : null);
-  for (let i = 0; i < pb.length; i++) pb[i] *= Math.pow(BODY_PRIOR[BL[i]] || 0.02, 0.25);
+  const VL = Attr.G.vehicle.labels, pv = probs('vehicle', e, l => vehAllowed(l, maj));
+  let sum = 0; for (let i = 0; i < pv.length; i++) { if (RARE[VL[i].make]) pv[i] *= 0.35; sum += pv[i]; }
+  for (let i = 0; i < pv.length; i++) pv[i] /= sum || 1;
+  // body type: the body-style read, the body styles of the likely makes/models (an Escalade is an SUV even from behind),
+  // and how common each style is on US roads
+  const BL = Attr.G.body.labels, pb = probs('body', e, ok ? l => ok.includes(l) : null), fromV = {};
+  for (let i = 0; i < pv.length; i++) { const b = VL[i].body; if (b) fromV[b] = (fromV[b] || 0) + pv[i]; }
+  for (let i = 0; i < pb.length; i++) pb[i] = Math.sqrt(pb[i] * ((fromV[BL[i]] || 0) + 0.02)) * Math.pow(BODY_PRIOR[BL[i]] || 0.02, 0.25);
   const body = BL[top2(pb)[0]];
   const pc = probs('color', e), CL = Attr.G.color.labels, [c1] = top2(pc); let color = CL[c1]; const cp = pc[c1];
   const px = tr.px;
@@ -1458,10 +1611,7 @@ function resolveVeh(tr) {
     }
   }
 
-  // make and model: only named when the model is sure AND agrees with the body type it sees; otherwise brand only, otherwise nothing
-  const VL = Attr.G.vehicle.labels, pv = probs('vehicle', e, l => vehAllowed(l, maj));
-  let sum = 0; for (let i = 0; i < pv.length; i++) { if (RARE[VL[i].make]) pv[i] *= 0.35; sum += pv[i]; }
-  for (let i = 0; i < pv.length; i++) pv[i] /= sum || 1;
+  // make and model: only named when the model is sure; otherwise brand only, otherwise nothing
   const [v1, v2] = top2(pv), L = VL[v1], p1 = pv[v1], p2 = v2 >= 0 ? pv[v2] : 0;
   let make = '', model = '', mmP = 0;
   if (!L.make) { if (p1 >= 0.9) { model = L.model; mmP = p1; } }
@@ -1469,7 +1619,7 @@ function resolveVeh(tr) {
   if (!model) {
     const mp = {}; VL.forEach((l, i) => { if (l.make) mp[l.make] = (mp[l.make] || 0) + pv[i]; });
     const ms = Object.entries(mp).sort((a, b) => b[1] - a[1]);
-    if (ms.length && ms[0][1] >= 0.6 && ms[0][1] - (ms[1] ? ms[1][1] : 0) >= 0.3) { make = ms[0][0]; mmP = ms[0][1]; }
+    if (ms.length && ms[0][1] >= 0.5 && ms[0][1] - (ms[1] ? ms[1][1] : 0) >= 0.3) { make = ms[0][0]; mmP = ms[0][1]; }
   }
   tr.at = {color, body: model && L.make ? L.body : body, make, model, mmP};
 }
@@ -1514,7 +1664,8 @@ function needsAttr(tr) {
   if (!tr.best || !tr.idc || tr.attrBusy) return false;
   if (tr.aq && tr.aq.length) return true;
   if (tr.attrRuns >= 3 || (tr.group !== 'veh' && tr.group !== 'ped')) return false;
-  if (tr.group === 'veh' ? tr.idPx.w < 64 : tr.idPx.h < 110) return false; // too small in the frame to say anything reliable
+  if (tr.group === 'veh' ? tr.idPx.w < 64 || tr.idVBox.w < 0.035 : tr.idPx.h < 110) return false; // too small in the frame to say anything reliable
+  if (tr.attrRuns >= 1 && tr.at && tr.at.model && tr.at.mmP >= 0.7) return false; // already sure: spend the time on other cars
   return !tr.attrQ || tr.best.q >= tr.attrQ * 1.5;
 }
 // One car = 1 image. One person = whole body, head (hair) and torso (top color), queued so live mode can spread them over frames.
@@ -1547,7 +1698,8 @@ function applyAttr(res, now, tk) {
 function dropAttr(ajobs) { for (const a of ajobs) { const m = attrMeta.get(a.aid); if (m) { attrMeta.delete(a.aid); m.tr.attrBusy = false; } } }
 function pickAttrJobs(list, maxImages) {
   if (!AI.attr || !S.attrOn || !Attr.ready) return [];
-  const c = list.filter(needsAttr).sort((a, b) => ((b.aq && b.aq.length) ? 1 : 0) - ((a.aq && a.aq.length) ? 1 : 0) || (a.attrQ ? 1 : 0) - (b.attrQ ? 1 : 0) || b.best.q - a.best.q);
+  // finish a person already started, then cars never looked at (cars before people), then the best-looking crops
+  const c = list.filter(needsAttr).sort((a, b) => ((b.aq && b.aq.length) ? 1 : 0) - ((a.aq && a.aq.length) ? 1 : 0) || (a.attrQ ? 1 : 0) - (b.attrQ ? 1 : 0) || (a.group === 'veh' ? 0 : 1) - (b.group === 'veh' ? 0 : 1) || b.best.q - a.best.q);
   const out = [];
   for (const tr of c) { if (out.length >= maxImages) break; out.push(...attrJobsFor(tr, maxImages - out.length)); }
   return out;
@@ -1556,7 +1708,8 @@ function pickAttrJobs(list, maxImages) {
 /* ---------- live identity scheduling (runs in its own worker, never blocks tracking) ---------- */
 function liveAttrTick(now) {
   if (Live.attrBusy || !AI.attr || !S.attrOn || !Attr.ready || !Live.tk || now - Live.attrT < 0.12) return;
-  const tk = Live.tk, ajobs = pickAttrJobs(tk.active.filter(x => x.confirmed && !x.self && now - x.firstT > 0.3), 2);
+  // one picture at a time: the next pick can go to a car that just showed up
+  const tk = Live.tk, ajobs = pickAttrJobs(tk.active.filter(x => x.confirmed && !x.self && now - x.firstT > 0.3), 1);
   if (!ajobs.length) return;
   Live.attrBusy = true; Live.attrT = now;
   attrReq(ajobs).then(res => { if (tk === Live.tk) applyAttr(res.attr, nowT(), tk); }).catch(e => console.warn('id', e)).finally(() => { dropAttr(ajobs); Live.attrBusy = false; });
@@ -1613,7 +1766,7 @@ function finishFS(FS, live) {
   const short = Math.min(FS.sw || 0, FS.sh || 0), res = !FS.src ? '--' : short >= 2100 ? '4K' : short >= 1400 ? '1440P' : short >= 1000 ? '1080P' : short >= 700 ? '720P' : `${short}P`;
   let tail = 'REPLAY';
   if (live) { const p = Geo.pos; if (p && Date.now() - p.timestamp < 10000) { tail = `GPS LOCK ±${Math.max(1, Math.round(p.coords.accuracy))} M`; const v = gpsSpeed(); if (v != null && v > 1) tail += ` // ${Math.round(v * 2.237)} MPH`; } else tail = 'NO GPS FIX'; }
-  const zm = live && Live.zoom > 1.05 ? ` // ${Live.zoom.toFixed(1)}×` : '';
+  const zm = live && Math.abs((Live.zoom || 1) - 1) > 0.05 ? ` // ${Live.zoom.toFixed(1)}×` : '';
   FS.camLine = `${(S.camLabel || 'IPHONE').toUpperCase()} // ${res}${FS.src ? (live ? Live.fps : '30') : ''}${zm} // ${tail}`;
   FS.envLine = live && S.autoWx && Wx.line ? Wx.line : (S.envText || '').toUpperCase();
   FS.sunLine = sunLine(d);
@@ -1693,13 +1846,15 @@ function setupZoom(vt) {
   let caps = {}; try { caps = vt && vt.getCapabilities ? vt.getCapabilities() : {}; } catch (e) {}
   const z = caps.zoom; if (!z || !(z.max > 1)) { box.hidden = true; return; }
   const cur = (vt.getSettings && vt.getSettings().zoom) || z.min || 1;
-  const levels = [1, 2, 3, 5, 10].filter(v => v >= (z.min || 1) - 1e-6 && v <= z.max + 1e-6);
+  // iPhone reports zoom like the Camera app (0.5 = ultra wide, 1 = main camera); other cameras start at 1 = native.
+  const base = (z.min || 1) < 1 ? 1 : (z.min || 1), zf = v => v / base;
+  const levels = [0.5, 1, 2, 3, 5, 10].filter(v => v >= (z.min || 1) - 1e-6 && v <= z.max + 1e-6);
   if (levels.length < 2) { box.hidden = true; return; }
-  Live.zoom = cur / (z.min || 1);
+  Live.zoom = zf(cur);
   for (const v of levels) {
     const b = document.createElement('button'); b.className = 'zb'; b.textContent = (v % 1 ? v.toFixed(1) : v) + '×'; b.setAttribute('aria-pressed', String(Math.abs(v - cur) < 0.05));
     b.addEventListener('click', async () => {
-      try { await vt.applyConstraints({advanced: [{zoom: v}]}); Live.zoom = v / (z.min || 1); box.querySelectorAll('.zb').forEach(x => x.setAttribute('aria-pressed', String(x === b))); Live.ego.reset(); }
+      try { await vt.applyConstraints({advanced: [{zoom: v}]}); Live.zoom = zf(v); box.querySelectorAll('.zb').forEach(x => x.setAttribute('aria-pressed', String(x === b))); Live.ego.reset(); }
       catch (e) { toast('This camera would not zoom.'); }
     });
     box.appendChild(b);
@@ -1919,7 +2074,7 @@ async function analyze() {
   stopPlay(); Vid.busy = true; Vid.cancel = false; setVidUI(); wake(true);
   try {
     if (!AI.ready) { busy('Loading AI', 0); await ensureAI(); }
-    const det = DETAIL[S.detail] || DETAIL.balanced, N = Math.max(1, Math.floor(Vid.dur * det.fps));
+    const det = window.__dbgDet || DETAIL[S.detail] || DETAIL.balanced, N = Math.max(1, Math.floor(Vid.dur * det.fps));
     const tk = new Tracker({live: false, history: true}), ego = new Ego(), scene = new Scene(), sceneTL = [];
     let jobs = [], lastT = null; const t0 = performance.now();
     for (let i = 0; i < N && !Vid.cancel; i++) {
